@@ -11,6 +11,8 @@ import numpy as np
 import pandas as pd
 from sklearn.cluster import KMeans
 
+from sampling_zoo.core.utils.versioned_disk_cache import configured_disk_cache
+
 from .backend.matrix_backend import MatrixRMTBackend
 from .backend.tensor_backend import TensorRMTBackend
 from .base_sampler import SpectralSamplerBase
@@ -168,6 +170,7 @@ class RMTContractionConfig:
     min_chunk_size: int = 1
     max_chunk_size: Optional[int] = None
     selection_method: str = "hybrid"
+    maxvol_solver: str = "pivoted_qr"
     leverage_cap_quantile: float = 0.95
     leverage_mixture_alpha: float = 0.25
     leverage_uniform_floor: float = 1e-12
@@ -301,6 +304,7 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
             min_chunk_size=cfg.min_chunk_size,
             max_chunk_size=cfg.max_chunk_size,
             selection_method=cfg.selection_method,
+            maxvol_solver=cfg.maxvol_solver,
             leverage_cap_quantile=cfg.leverage_cap_quantile,
             leverage_mixture_alpha=cfg.leverage_mixture_alpha,
             leverage_uniform_floor=cfg.leverage_uniform_floor,
@@ -913,6 +917,7 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
             "total_seconds": float(perf_counter() - fit_started),
             "cold_start": not structure_cache_hit,
             "structure_cache_hit": bool(structure_cache_hit),
+            "structure_cache_source": str(self.structure_cache_source_),
         }
         self.diagnostics_["runtime"] = dict(self.runtime_diagnostics_)
         progress_write(
@@ -923,6 +928,7 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
         return self
 
     def _start_fit(self) -> np.random.Generator:
+        self.structure_cache_source_ = "miss"
         self.backend_ = self._resolve_backend()
         self._rmt_backend = self._make_rmt_backend()
         self.view_specs_ = []
@@ -1026,10 +1032,23 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
     ) -> Optional[Dict[str, Any]]:
         if not self._can_use_structure_cache(target):
             return None
-        cached = self._STRUCTURE_CACHE.get(str(self.structure_cache_key))
+        key = str(self.structure_cache_key)
+        cached = self._STRUCTURE_CACHE.get(key)
         if cached is None:
-            return None
-        self._touch_structure_cache_key(str(self.structure_cache_key))
+            disk_cache = configured_disk_cache(
+                "sampler_structure",
+                schema_version="rmt-structure-v1-20260916",
+            )
+            cached = None if disk_cache is None else disk_cache.load(key)
+            if not isinstance(cached, dict):
+                return None
+            self._STRUCTURE_CACHE[key] = cached
+            self._touch_structure_cache_key(key)
+            self._evict_structure_cache_if_needed()
+            self.structure_cache_source_ = "disk"
+        else:
+            self.structure_cache_source_ = "memory"
+        self._touch_structure_cache_key(key)
         return copy.deepcopy(cached)
 
     def _store_cached_structure(
@@ -1041,12 +1060,35 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
         if self._structure_cache_limit() <= 0:
             return
         key = str(self.structure_cache_key)
-        self._STRUCTURE_CACHE[key] = {
+        cached = {
             name: copy.deepcopy(getattr(self, name, None))
             for name in self._structure_cache_attribute_names()
         }
+        self._STRUCTURE_CACHE[key] = cached
         self._touch_structure_cache_key(key)
         self._evict_structure_cache_if_needed()
+        disk_cache = configured_disk_cache(
+            "sampler_structure",
+            schema_version="rmt-structure-v1-20260916",
+        )
+        if (
+            disk_cache is not None
+            and self._estimated_cache_bytes(cached) <= disk_cache.max_entry_bytes
+        ):
+            disk_cache.store(key, cached)
+
+    @classmethod
+    def _estimated_cache_bytes(cls, value: Any) -> int:
+        if isinstance(value, np.ndarray):
+            return int(value.nbytes)
+        if isinstance(value, (pd.DataFrame, pd.Series)):
+            usage = value.memory_usage(index=True, deep=True)
+            return int(usage.sum() if hasattr(usage, "sum") else usage)
+        if isinstance(value, dict):
+            return sum(cls._estimated_cache_bytes(item) for item in value.values())
+        if isinstance(value, (list, tuple, set)):
+            return sum(cls._estimated_cache_bytes(item) for item in value)
+        return 0
 
     def _restore_cached_structure(self, cached: Dict[str, Any]) -> None:
         for name in self._structure_cache_attribute_names():
@@ -2380,6 +2422,7 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
             ridge_scores=ridge_scores,
             ridge_lambda=ridge_lambda,
             training_reweighting=self.training_reweighting,
+            maxvol_solver=self.maxvol_solver,
         )
 
     def _record_partition_sketch(
@@ -2443,6 +2486,7 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
             ridge_scores=ridge_scores,
             ridge_lambda=ridge_lambda,
             training_reweighting=self.training_reweighting,
+            maxvol_solver=self.maxvol_solver,
         )
 
     def _project_new_unfolding(self, M_new: np.ndarray) -> np.ndarray:
@@ -2566,6 +2610,7 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
             "leverage_entropy": entropy,
             "effective_sample_count": eff_n,
             "row_selection_method": self.selection_method,
+            "maxvol_solver": self.maxvol_solver,
             "leverage_cap_quantile": float(self.leverage_cap_quantile),
             "leverage_mixture_alpha": float(self.leverage_mixture_alpha),
             "leverage_uniform_floor": float(self.leverage_uniform_floor),
@@ -2808,6 +2853,9 @@ class RawFeatureClusterSampler(RMTContractionTensorSampler):
         self.diagnostics_["fit_runtime_seconds"] = self.fit_runtime_seconds_
         self.diagnostics_["fit_stage_seconds"] = dict(stage_seconds)
         self.diagnostics_["structure_cache_hit"] = bool(structure_cache_hit)
+        self.diagnostics_["structure_cache_source"] = str(
+            self.structure_cache_source_
+        )
         progress_write(
             f"[raw-feature completed] duration={self.fit_runtime_seconds_:.3f}s "
             f"structure_cache={'hit' if structure_cache_hit else 'miss'}",

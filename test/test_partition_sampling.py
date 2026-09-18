@@ -4,6 +4,8 @@ import numpy as np
 import pytest
 
 from sampling_zoo.core.sampling_strategies.spectral.partition_sampling import (
+    build_partition_sketch_plan,
+    greedy_maxvol_indices,
     partition_membership_fingerprint,
     select_partition_indices,
 )
@@ -59,3 +61,62 @@ def test_partition_fingerprint_is_invariant_to_label_permutation() -> None:
 
     assert first == second
     assert first != partition_membership_fingerprint([4, 8, 4, 8, 4, 2])
+
+
+def test_pivoted_qr_maxvol_matches_legacy_through_full_row_rank() -> None:
+    rng = np.random.default_rng(123)
+    embedding = rng.normal(size=(160, 24))
+    indices = np.arange(len(embedding))
+
+    fast = greedy_maxvol_indices(
+        indices,
+        24,
+        embedding,
+        solver="pivoted_qr",
+    )
+    legacy = greedy_maxvol_indices(
+        indices,
+        24,
+        embedding,
+        solver="legacy_recompute",
+    )
+
+    assert np.array_equal(fast, legacy)
+
+
+def test_pivoted_qr_maxvol_completes_exact_budget_beyond_rank() -> None:
+    rng = np.random.default_rng(456)
+    embedding = rng.normal(size=(180, 12))
+    indices = np.arange(len(embedding))
+
+    first = greedy_maxvol_indices(indices, 70, embedding, solver="pivoted_qr")
+    second = greedy_maxvol_indices(indices, 70, embedding, solver="pivoted_qr")
+    legacy_prefix = greedy_maxvol_indices(
+        indices,
+        embedding.shape[1],
+        embedding,
+        solver="legacy_recompute",
+    )
+
+    assert np.array_equal(first, second)
+    assert first.size == 70
+    assert np.unique(first).size == first.size
+    assert np.array_equal(first[: embedding.shape[1]], legacy_prefix)
+
+
+def test_hybrid_plan_records_fast_maxvol_solver() -> None:
+    rng = np.random.default_rng(789)
+    embedding = rng.normal(size=(100, 10))
+    scores = np.sum(embedding * embedding, axis=1)
+
+    plan = build_partition_sketch_plan(
+        np.arange(len(embedding)),
+        target_size=40,
+        selection_method="hybrid",
+        scores=scores,
+        embedding=embedding,
+        maxvol_solver="pivoted_qr",
+    )
+
+    assert plan.selected_indices.size == 40
+    assert plan.metadata["maxvol_solver"] == "pivoted_qr"

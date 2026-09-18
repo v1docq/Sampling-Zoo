@@ -23,10 +23,16 @@ import openml
 # slow suite-wide ``list_tasks`` endpoint for the standard medium benchmark.
 KNOWN_OPENML_SUITE_TASK_IDS: dict[int, dict[str, int]] = {
     269: {
+        "Airlines_DepDelay_10M": 359929,
+        "Allstate_Claims_Severity": 233212,
+        "Buzzinsocialmedia_Twitter": 233213,
+        "Yolanda": 317614,
+        "black_friday": 359937,
         "diamonds": 233211,
         "house_16H": 359952,
         "house_sales": 359949,
         "elevators": 359936,
+        "nyc-taxi-green-dec-2016": 359943,
         "pol": 359946,
         "Brazilian_houses": 359938,
         "OnlineNewsPopularity": 359941,

@@ -6,6 +6,7 @@ import hashlib
 from typing import Sequence
 
 import numpy as np
+from scipy.linalg.lapack import get_lapack_funcs
 
 from .leverage_sketch import (
     build_deterministic_sketch_plan,
@@ -41,6 +42,7 @@ def select_partition_indices(
     ridge_scores: np.ndarray | None = None,
     ridge_lambda: float | None = None,
     training_reweighting: str = "none",
+    maxvol_solver: str = "pivoted_qr",
 ) -> np.ndarray:
     """Return selected indices while retaining the legacy array interface."""
 
@@ -57,6 +59,7 @@ def select_partition_indices(
         ridge_scores=ridge_scores,
         ridge_lambda=ridge_lambda,
         training_reweighting=training_reweighting,
+        maxvol_solver=maxvol_solver,
     ).selected_indices.copy()
 
 
@@ -74,6 +77,7 @@ def build_partition_sketch_plan(
     ridge_scores: np.ndarray | None = None,
     ridge_lambda: float | None = None,
     training_reweighting: str = "none",
+    maxvol_solver: str = "pivoted_qr",
 ) -> ExactBudgetSketchPlan:
     """Plan one exact-size row sketch without sampler or model side effects."""
 
@@ -104,12 +108,18 @@ def build_partition_sketch_plan(
             reweighting=training_reweighting,
         )
     if method == "maxvol":
-        selected = greedy_maxvol_indices(indices, target_size, embedding)
+        selected = greedy_maxvol_indices(
+            indices,
+            target_size,
+            embedding,
+            solver=maxvol_solver,
+        )
         return build_deterministic_sketch_plan(
             indices,
             selected,
             policy=method,
             scores=scores,
+            metadata={"maxvol_solver": _normalize_maxvol_solver(maxvol_solver)},
         )
     if method != "hybrid":
         raise ValueError(
@@ -125,6 +135,7 @@ def build_partition_sketch_plan(
             remaining,
             target_size - len(picked),
             embedding,
+            solver=maxvol_solver,
         )
         picked.extend(extra.tolist())
     selected = np.asarray(picked[:target_size], dtype=int)
@@ -133,6 +144,7 @@ def build_partition_sketch_plan(
         selected,
         policy=method,
         scores=scores,
+        metadata={"maxvol_solver": _normalize_maxvol_solver(maxvol_solver)},
     )
 
 
@@ -140,12 +152,74 @@ def greedy_maxvol_indices(
     candidate_indices: Sequence[int] | np.ndarray,
     target_size: int,
     embedding: np.ndarray,
+    *,
+    solver: str = "pivoted_qr",
 ) -> np.ndarray:
+    """Select a deterministic greedy maximum-volume row subset.
+
+    ``pivoted_qr`` uses the LAPACK column-pivoted QR routine on the transposed
+    row matrix.  It implements the same residual-norm pivot rule as the legacy
+    loop, but factorizes the matrix once instead of rebuilding a QR basis after
+    every selected row.  The pivot prefix is identical to the legacy method up
+    to the numerical rank of the representation.  Beyond that rank every
+    remaining row has zero additional volume; LAPACK supplies a stable
+    deterministic completion instead of spending most of the runtime ordering
+    floating-point residual noise.
+
+    ``legacy_recompute`` is retained for exact reproduction of historical
+    artifacts, including their post-rank numerical tie breaking.
+    """
+
     indices = np.asarray(candidate_indices, dtype=int)
     target_size = max(0, min(int(target_size), indices.size))
     if indices.size <= target_size:
         return indices.copy()
     rows = np.asarray(embedding, dtype=float)[indices]
+    resolved_solver = _normalize_maxvol_solver(solver)
+    if resolved_solver == "pivoted_qr":
+        return _pivoted_qr_maxvol_indices(indices, target_size, rows)
+    return _legacy_greedy_maxvol_indices(indices, target_size, rows)
+
+
+def _normalize_maxvol_solver(value: str) -> str:
+    normalized = str(value).strip().lower()
+    aliases = {
+        "fast": "pivoted_qr",
+        "lapack": "pivoted_qr",
+        "legacy": "legacy_recompute",
+    }
+    normalized = aliases.get(normalized, normalized)
+    if normalized not in {"pivoted_qr", "legacy_recompute"}:
+        raise ValueError(
+            "maxvol_solver must be one of: pivoted_qr, legacy_recompute"
+        )
+    return normalized
+
+
+def _pivoted_qr_maxvol_indices(
+    indices: np.ndarray,
+    target_size: int,
+    rows: np.ndarray,
+) -> np.ndarray:
+    # GEQP3 works on columns, hence the transposition: candidate rows become
+    # columns whose pivot order is the greedy residual-volume order.  Calling
+    # LAPACK directly avoids constructing Q, which is not needed here.
+    matrix = np.array(rows.T, dtype=float, order="F", copy=True)
+    geqp3 = get_lapack_funcs("geqp3", (matrix,))
+    _qr, pivots, _tau, _work, info = geqp3(matrix, overwrite_a=1)
+    if info != 0:
+        raise np.linalg.LinAlgError(
+            f"LAPACK geqp3 failed while selecting max-volume rows (info={info})"
+        )
+    pivot_positions = np.asarray(pivots, dtype=int) - 1
+    return indices[pivot_positions[:target_size]]
+
+
+def _legacy_greedy_maxvol_indices(
+    indices: np.ndarray,
+    target_size: int,
+    rows: np.ndarray,
+) -> np.ndarray:
     first = int(np.argmax(np.sum(rows * rows, axis=1)))
     picked_local = [first]
     basis = _orthonormal_basis(rows[[first]])

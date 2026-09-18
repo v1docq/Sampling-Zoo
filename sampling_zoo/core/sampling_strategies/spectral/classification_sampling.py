@@ -261,6 +261,7 @@ def select_class_aware_partition_indices(
     ridge_scores: np.ndarray | None = None,
     ridge_lambda: float | None = None,
     training_reweighting: str = "none",
+    maxvol_solver: str = "pivoted_qr",
 ) -> ClassCoverageSelectionPlan:
     """Select an exact-size subset while preserving every locally observed class."""
 
@@ -333,6 +334,7 @@ def select_class_aware_partition_indices(
                 ridge_scores=ridge_scores,
                 ridge_lambda=ridge_lambda,
                 training_reweighting=training_reweighting,
+                maxvol_solver=maxvol_solver,
             )
             for class_index, class_size in enumerate(allocation)
         ]
@@ -355,6 +357,7 @@ def select_class_aware_partition_indices(
                 ridge_scores=ridge_scores,
                 ridge_lambda=ridge_lambda,
                 training_reweighting=training_reweighting,
+                maxvol_solver=maxvol_solver,
             )
             for class_index in range(classes.size)
         ]
@@ -377,6 +380,7 @@ def select_class_aware_partition_indices(
                 ridge_scores=ridge_scores,
                 ridge_lambda=ridge_lambda,
                 training_reweighting=training_reweighting,
+                maxvol_solver=maxvol_solver,
             )
             sketch_plans.append(remaining_plan)
             selected = np.concatenate(

@@ -79,6 +79,9 @@ def fold_to_contract(fold: Any) -> FoldContract:
         n_train=_safe_len(getattr(fold, "X_train", None)),
         n_val=_safe_len(getattr(fold, "X_val", None)),
         n_test=_safe_len(getattr(fold, "X_test", None)),
+        n_selection_val=_safe_len(
+            getattr(fold, "X_selection_val", None)
+        ),
     )
 
 

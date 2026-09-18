@@ -34,6 +34,7 @@ from sampling_zoo.core.utils.partition_training import (
 )
 from sampling_zoo.core.utils.progress import progress_bar, progress_iter, progress_write
 from sampling_zoo.core.utils.routed_em_refiner import RoutedEMModelRefiner
+from sampling_zoo.core.utils.versioned_disk_cache import configured_disk_cache
 
 try:
     from lightgbm import LGBMRegressor, LGBMClassifier
@@ -52,6 +53,8 @@ class SamplingEnsemble:
     _PARTITION_CACHE_ORDER: List[str] = []
     _TRAINED_PARTITION_CACHE: Dict[str, Dict[str, Any]] = {}
     _TRAINED_PARTITION_CACHE_ORDER: List[str] = []
+    _INFERENCE_PREDICTION_CACHE: Dict[str, Dict[str, np.ndarray]] = {}
+    _INFERENCE_PREDICTION_CACHE_ORDER: List[str] = []
 
     def __init__(self,
                  problem: str,
@@ -85,6 +88,15 @@ class SamplingEnsemble:
         self.show_progress = show_progress
         self.validation_pruning = self._normalize_validation_pruning(
             self.partitioner_config.get('validation_pruning', True)
+        )
+        self.validation_pruning_min_relative_improvement = (
+            self._normalize_nonnegative_float(
+                self.partitioner_config.get(
+                    'validation_pruning_min_relative_improvement',
+                    0.0,
+                ),
+                name='validation_pruning_min_relative_improvement',
+            )
         )
         self.partition_model_mode = normalize_partition_model_mode(
             self.partitioner_config.get('partition_model_mode')
@@ -121,6 +133,12 @@ class SamplingEnsemble:
         self.budget_policy_ = {'applied': False}
         self.partition_cache_status_ = 'disabled'
         self.trained_partition_cache_status_ = 'disabled'
+        self.inference_prediction_cache_status_ = 'disabled'
+        self.selection_prediction_cache_status_ = 'disabled'
+        self.test_model_predict_calls_ = 0
+        self.test_model_predict_calls_avoided_ = 0
+        self.selection_model_predict_calls_ = 0
+        self.selection_model_predict_calls_avoided_ = 0
 
     @staticmethod
     def _normalize_validation_pruning(value: Any) -> bool:
@@ -135,6 +153,13 @@ class SamplingEnsemble:
             "validation_pruning must be a boolean or one of "
             "on/off, enabled/disabled"
         )
+
+    @staticmethod
+    def _normalize_nonnegative_float(value: Any, *, name: str) -> float:
+        normalized = float(value)
+        if not np.isfinite(normalized) or normalized < 0:
+            raise ValueError(f"{name} must be a finite non-negative number")
+        return normalized
 
     def _log(self, message: str) -> None:
         progress_write(message, enabled=self.show_progress)
@@ -195,7 +220,10 @@ class SamplingEnsemble:
                     )
                     self._store_cached_base_partitions(self.partitions)
                 else:
-                    self._log("[cache] base_partitions=hit; reuse partitioner and chunks")
+                    self._log(
+                        f"[cache] base_partitions={self.partition_cache_status_}; "
+                        "reuse partitioner and chunks"
+                    )
                     self.partitions = cached_partitions
                 stage.update(1)
                 timings['partitioner_fit_and_collect'] = perf_counter() - started
@@ -248,6 +276,7 @@ class SamplingEnsemble:
             'budget_application',
             '_partition_cache_key',
             '_trained_partition_cache_key',
+            '_inference_prediction_cache_key',
             'experiment_chunk_fraction',
             'experiment_scenario',
             'force_chunking',
@@ -259,6 +288,8 @@ class SamplingEnsemble:
             'router',
             'router_n_estimators',
             'router_max_depth',
+            'validation_pruning',
+            'validation_pruning_min_relative_improvement',
             'gating_hidden_dim',
             'gating_epochs',
             'gating_lr',
@@ -542,11 +573,36 @@ class SamplingEnsemble:
             return None
         normalized_key = str(cache_key)
         cached = self._PARTITION_CACHE.get(normalized_key)
+        cache_source = 'memory'
+        strategy_name = self._strategy_name()
+        if cached is None and strategy_name in {'difficulty', 'uncertainty'}:
+            # Persist only genuinely expensive supervised partitioning. Random
+            # and stratified chunks are cheap to rebuild, while spectral
+            # samplers persist their large budget-independent structure via a
+            # dedicated cache.
+            disk_cache = configured_disk_cache(
+                'base_partitions',
+                schema_version='base-partitions-v1-20260916',
+            )
+            if disk_cache is not None:
+                disk_entry = disk_cache.load(normalized_key)
+                if (
+                    isinstance(disk_entry, dict)
+                    and 'partitioner' in disk_entry
+                    and isinstance(disk_entry.get('partitions'), dict)
+                ):
+                    cached = disk_entry
+                    cache_source = 'disk'
+                    if self._partition_cache_limit() > 0:
+                        self._PARTITION_CACHE[normalized_key] = cached
+                        self._touch_partition_cache_key(normalized_key)
+                        self._evict_partition_cache_if_needed()
         if cached is None:
             self.partition_cache_status_ = 'miss'
             return None
-        self.partition_cache_status_ = 'hit'
-        self._touch_partition_cache_key(normalized_key)
+        self.partition_cache_status_ = 'disk_hit' if cache_source == 'disk' else 'hit'
+        if cache_source == 'memory':
+            self._touch_partition_cache_key(normalized_key)
         self.partitioner = cached['partitioner']
         self.budget_policy_ = copy.deepcopy(cached.get('budget_policy', {'applied': False}))
         return copy.deepcopy(cached['partitions'])
@@ -555,15 +611,23 @@ class SamplingEnsemble:
         cache_key = self.partitioner_config.get('_partition_cache_key')
         if not cache_key:
             return
-        if self._partition_cache_limit() <= 0:
-            self._evict_partition_cache_if_needed()
-            return
         normalized_key = str(cache_key)
-        self._PARTITION_CACHE[normalized_key] = {
+        cached_entry = {
             'partitioner': self.partitioner,
             'partitions': copy.deepcopy(partitions),
             'budget_policy': copy.deepcopy(getattr(self, 'budget_policy_', {'applied': False})),
         }
+        if self._strategy_name() in {'difficulty', 'uncertainty'}:
+            disk_cache = configured_disk_cache(
+                'base_partitions',
+                schema_version='base-partitions-v1-20260916',
+            )
+            if disk_cache is not None:
+                disk_cache.store(normalized_key, cached_entry)
+        if self._partition_cache_limit() <= 0:
+            self._evict_partition_cache_if_needed()
+            return
+        self._PARTITION_CACHE[normalized_key] = cached_entry
         self._touch_partition_cache_key(normalized_key)
         self._evict_partition_cache_if_needed()
 
@@ -1847,12 +1911,34 @@ class SamplingEnsemble:
             )
             return
 
-        _selected, best_score = self.select_best_models_forward(
+        full_models = list(self.models)
+        selected, best_score = self.select_best_models_forward(
             X_val=X_val,
             y_val=y_val,
             metric_is_better=metric_is_better,
             validation_metric=validation_metric,
         )
+
+        full_score = full_metrics.get(validation_metric)
+        threshold = self.validation_pruning_min_relative_improvement
+        relative_improvement = self._relative_metric_improvement(
+            candidate=best_score,
+            baseline=full_score,
+            metric_is_better=metric_is_better,
+        )
+        selection_policy = 'forward_pruning'
+        if (
+            len(selected) < len(full_models)
+            and relative_improvement < threshold
+        ):
+            self.models = full_models
+            best_score = full_score
+            selection_policy = 'forward_pruning_guard_kept_all_experts'
+            self._log(
+                "Forward pruning guard: keep all experts because relative "
+                f"improvement={relative_improvement:.6f} is below "
+                f"threshold={threshold:.6f}"
+            )
 
         reduced_metrics = self._evaluate_current_ensemble(X_val, y_val)
         self._log(f"Ensemble metrics after pruning: {reduced_metrics}")
@@ -1865,7 +1951,36 @@ class SamplingEnsemble:
             reduced_metrics=reduced_metrics,
             best_score=best_score,
             validation_metric=validation_metric,
-            selection_policy='forward_pruning',
+            selection_policy=selection_policy,
+        )
+
+        self.validation_diagnostics_.update({
+            'pruning_relative_improvement': float(relative_improvement),
+            'pruning_min_relative_improvement': float(threshold),
+            'pruning_candidate_model_count': int(len(selected)),
+            'pruning_full_model_count': int(len(full_models)),
+        })
+
+    @staticmethod
+    def _relative_metric_improvement(
+        *,
+        candidate: Any,
+        baseline: Any,
+        metric_is_better: Callable,
+    ) -> float:
+        if candidate is None or baseline is None:
+            return 0.0
+        candidate_value = float(candidate)
+        baseline_value = float(baseline)
+        if not (
+            np.isfinite(candidate_value)
+            and np.isfinite(baseline_value)
+            and metric_is_better(candidate_value, baseline_value)
+        ):
+            return 0.0
+        return float(
+            abs(candidate_value - baseline_value)
+            / max(abs(baseline_value), np.finfo(float).eps)
         )
 
     def _uses_moe_routing(self) -> bool:
@@ -2563,6 +2678,36 @@ class SamplingEnsemble:
                 models=models,
             )
         batch_size = batch_size or self.bs_size
+        active_models = self._ensure_active_models(models)
+        if (
+            stage in {'inference', 'selection_validation'}
+            and self.problem == 'regression'
+            and self._inference_prediction_cache_key(stage=stage)
+        ):
+            predictions = self._cached_regression_expert_predictions(
+                features,
+                active_models,
+                batch_size=batch_size,
+                stage=stage,
+            )
+            if self.ensemble_method == 'voting':
+                return np.mean(predictions, axis=0)
+            if self.ensemble_method == 'weighted':
+                return np.average(
+                    predictions,
+                    axis=0,
+                    weights=self._validation_weights(active_models),
+                )
+            if self.ensemble_method == 'routed_weighted':
+                combined_weights = self._combined_routing_weights(
+                    features,
+                    active_models,
+                )
+                return np.sum(
+                    np.column_stack(predictions) * combined_weights,
+                    axis=1,
+                )
+            raise ValueError(f"Unknown ensemble method: {self.ensemble_method}")
         n_samples = len(features)
         batches = []
         total_batches = (n_samples + batch_size - 1) // batch_size
@@ -2576,8 +2721,167 @@ class SamplingEnsemble:
             start = batch_idx * batch_size
             end = min(start + batch_size, n_samples)
             batch = features.iloc[start:end] if isinstance(features, pd.DataFrame) else features[start:end]
-            batches.append(self.ensemble_predict(batch, stage=stage, models=models))
+            batches.append(
+                self.ensemble_predict(
+                    batch,
+                    stage=stage,
+                    models=active_models,
+                )
+            )
         return np.concatenate(batches)
+
+    def _inference_prediction_cache_key(
+        self,
+        *,
+        stage: str = 'inference',
+    ) -> Optional[str]:
+        config_key = (
+            '_selection_prediction_cache_key'
+            if stage == 'selection_validation'
+            else '_inference_prediction_cache_key'
+        )
+        raw_key = self.partitioner_config.get(config_key)
+        if not raw_key:
+            return None
+        return json.dumps(
+            {
+                'base': str(raw_key),
+                'problem': self.problem,
+                'stage': stage,
+            },
+            sort_keys=True,
+        )
+
+    @classmethod
+    def _inference_prediction_cache_limit(cls) -> int:
+        raw_value = os.getenv(
+            'SAMPLING_ZOO_INFERENCE_PREDICTION_CACHE_SIZE',
+            '8',
+        )
+        try:
+            return max(0, int(raw_value))
+        except ValueError:
+            return 8
+
+    @classmethod
+    def _touch_inference_prediction_cache_key(cls, cache_key: str) -> None:
+        try:
+            cls._INFERENCE_PREDICTION_CACHE_ORDER.remove(cache_key)
+        except ValueError:
+            pass
+        cls._INFERENCE_PREDICTION_CACHE_ORDER.append(cache_key)
+
+    @classmethod
+    def _evict_inference_prediction_cache_if_needed(cls) -> None:
+        limit = cls._inference_prediction_cache_limit()
+        if limit <= 0:
+            cls._INFERENCE_PREDICTION_CACHE.clear()
+            cls._INFERENCE_PREDICTION_CACHE_ORDER.clear()
+            return
+        while len(cls._INFERENCE_PREDICTION_CACHE_ORDER) > limit:
+            old_key = cls._INFERENCE_PREDICTION_CACHE_ORDER.pop(0)
+            cls._INFERENCE_PREDICTION_CACHE.pop(old_key, None)
+
+    def _cached_regression_expert_predictions(
+        self,
+        features: pd.DataFrame,
+        active_models: List[Dict[str, Any]],
+        *,
+        batch_size: int,
+        stage: str = 'inference',
+    ) -> List[np.ndarray]:
+        cache_key = self._inference_prediction_cache_key(stage=stage)
+        is_selection = stage == 'selection_validation'
+        status_attribute = (
+            'selection_prediction_cache_status_'
+            if is_selection
+            else 'inference_prediction_cache_status_'
+        )
+        if cache_key is None or self._inference_prediction_cache_limit() <= 0:
+            setattr(self, status_attribute, 'disabled')
+            return [
+                np.asarray(
+                    self._run_inference(
+                        model_info['model'],
+                        features,
+                        calculation_mode='batch',
+                        batch_size=batch_size,
+                    )[0]
+                )
+                for model_info in active_models
+            ]
+
+        entry = self._INFERENCE_PREDICTION_CACHE.get(cache_key)
+        cache_source = 'memory'
+        disk_cache = configured_disk_cache(
+            'selection_predictions' if is_selection else 'test_predictions',
+            schema_version='regression-predictions-v1-20260916',
+        )
+        if entry is None and disk_cache is not None:
+            disk_entry = disk_cache.load(cache_key)
+            if isinstance(disk_entry, dict) and all(
+                isinstance(value, np.ndarray)
+                for value in disk_entry.values()
+            ):
+                entry = disk_entry
+                cache_source = 'disk'
+        if entry is None:
+            entry = {}
+        self._INFERENCE_PREDICTION_CACHE[cache_key] = entry
+        existing_names = set(entry)
+        missing_models = [
+            model_info
+            for model_info in active_models
+            if str(model_info.get('name')) not in entry
+        ]
+        if not missing_models:
+            setattr(self, status_attribute, (
+                'disk_hit' if cache_source == 'disk' else 'hit'
+            ))
+        elif existing_names:
+            setattr(self, status_attribute, (
+                'disk_partial_hit'
+                if cache_source == 'disk'
+                else 'partial_hit'
+            ))
+        else:
+            setattr(self, status_attribute, 'miss')
+
+        total_batches = int(np.ceil(len(features) / max(batch_size, 1)))
+        for model_info in missing_models:
+            name = str(model_info.get('name'))
+            labels, _ = self._run_inference(
+                model_info['model'],
+                features,
+                calculation_mode='batch',
+                batch_size=batch_size,
+            )
+            predictions = np.asarray(labels).copy()
+            predictions.setflags(write=False)
+            entry[name] = predictions
+            if is_selection:
+                self.selection_model_predict_calls_ += total_batches
+            else:
+                self.test_model_predict_calls_ += total_batches
+
+        if missing_models and disk_cache is not None:
+            disk_cache.store(cache_key, entry)
+
+        cached_active_count = len(active_models) - len(missing_models)
+        if is_selection:
+            self.selection_model_predict_calls_avoided_ += (
+                cached_active_count * total_batches
+            )
+        else:
+            self.test_model_predict_calls_avoided_ += (
+                cached_active_count * total_batches
+            )
+        self._touch_inference_prediction_cache_key(cache_key)
+        self._evict_inference_prediction_cache_if_needed()
+        return [
+            np.asarray(entry[str(model_info.get('name'))])
+            for model_info in active_models
+        ]
 
 class SingleModelImplementation(SamplingEnsemble):
     """
