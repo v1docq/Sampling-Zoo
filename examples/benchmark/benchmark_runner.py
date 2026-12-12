@@ -7,6 +7,7 @@ from time import perf_counter
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 import sys
 import gc
+import os
 import resource
 
 import numpy as np
@@ -424,7 +425,6 @@ class EnsembleFoldBenchmarkExecutor:
         seed: int,
         show_progress: bool,
         resume_plan: ResumePlan | None = None,
-        stratify_regression_validation: bool = False,
     ) -> None:
         self.logger = logger
         self.loader = loader
@@ -432,9 +432,6 @@ class EnsembleFoldBenchmarkExecutor:
         self.seed = seed
         self.show_progress = show_progress
         self.resume_plan = resume_plan
-        self.stratify_regression_validation = bool(
-            stratify_regression_validation
-        )
         self.skipped_leaf_keys: set[str] = set()
 
     def run_strategy_folds(
@@ -738,8 +735,6 @@ class EnsembleFoldBenchmarkExecutor:
                 X_validation_holdout,
                 y_validation_holdout,
                 max_rows_per_validation=12000,
-                random_state=random_state + 1,
-                stratify_regression=self.stratify_regression_validation,
             )
         )
         return (
@@ -757,8 +752,6 @@ class EnsembleFoldBenchmarkExecutor:
         y_holdout: Any,
         *,
         max_rows_per_validation: int,
-        random_state: int = 42,
-        stratify_regression: bool = False,
     ) -> tuple[Any, Any, Any, Any]:
         """Split one seed-dependent holdout into pruning and selection sets.
 
@@ -777,56 +770,8 @@ class EnsembleFoldBenchmarkExecutor:
                 EnsembleFoldBenchmarkExecutor._take_rows(y_holdout, empty),
             )
         per_set = min(int(max_rows_per_validation), n_rows // 2)
-        if stratify_regression and per_set > 0:
-            # Regression RMSE is highly sensitive to rare target extremes.
-            # Select evenly spaced target ranks, pair adjacent quantiles, and
-            # randomly send one member of every pair to each validation role.
-            # This preserves disjointness while ensuring that both sets cover
-            # the tails instead of occasionally losing them to a small random
-            # sample.
-            y_values = np.asarray(y_holdout)
-            order = np.argsort(y_values, kind="stable")
-            selected_positions = np.rint(
-                np.linspace(0, n_rows - 1, num=2 * per_set)
-            ).astype(int)
-            selected = order[selected_positions].reshape(per_set, 2)
-            pruning: list[int] = []
-            selection: list[int] = []
-            pruning_second_moment = 0.0
-            selection_second_moment = 0.0
-            rng = np.random.default_rng(random_state)
-            for pair in selected[::-1]:
-                first, second = map(int, pair)
-                first_square = float(y_values[first]) ** 2
-                second_square = float(y_values[second]) ** 2
-                if second_square > first_square:
-                    larger, smaller = second, first
-                    larger_square, smaller_square = second_square, first_square
-                else:
-                    larger, smaller = first, second
-                    larger_square, smaller_square = first_square, second_square
-                send_larger_to_pruning = (
-                    pruning_second_moment < selection_second_moment
-                    or (
-                        pruning_second_moment == selection_second_moment
-                        and bool(rng.integers(0, 2))
-                    )
-                )
-                if send_larger_to_pruning:
-                    pruning.append(larger)
-                    selection.append(smaller)
-                    pruning_second_moment += larger_square
-                    selection_second_moment += smaller_square
-                else:
-                    pruning.append(smaller)
-                    selection.append(larger)
-                    pruning_second_moment += smaller_square
-                    selection_second_moment += larger_square
-            pruning_indices = np.asarray(pruning, dtype=int)
-            selection_indices = np.asarray(selection, dtype=int)
-        else:
-            pruning_indices = np.arange(per_set, dtype=int)
-            selection_indices = np.arange(per_set, per_set * 2, dtype=int)
+        pruning_indices = np.arange(per_set, dtype=int)
+        selection_indices = np.arange(per_set, per_set * 2, dtype=int)
         return (
             EnsembleFoldBenchmarkExecutor._take_rows(X_holdout, pruning_indices),
             EnsembleFoldBenchmarkExecutor._take_rows(X_holdout, selection_indices),
@@ -1040,7 +985,11 @@ class EnsembleFoldBenchmarkExecutor:
 
         selection_infer_started = perf_counter()
         selection_validation_metrics: dict[str, Any] = {}
-        if len(X_selection_val_df) > 0:
+        skip_selection_validation = os.getenv(
+            "SAMPLING_ZOO_SKIP_DIRECT_SELECTION_VALIDATION",
+            "",
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        if len(X_selection_val_df) > 0 and not skip_selection_validation:
             with self.logger.stage(
                 "fold.selection_validation_inference",
                 **event_details,
@@ -1073,6 +1022,15 @@ class EnsembleFoldBenchmarkExecutor:
                         else None
                     ),
                 )
+        elif skip_selection_validation:
+            self.logger.log_event(
+                "fold.selection_validation_inference",
+                status="skipped",
+                details={
+                    **event_details,
+                    "reason": "direct-only reference does not require configuration selection",
+                },
+            )
         selection_infer_time = perf_counter() - selection_infer_started
 
         infer_started = perf_counter()
@@ -1172,6 +1130,22 @@ class EnsembleFoldBenchmarkExecutor:
         n_samples = len(X_test_df)
         if n_samples == 0:
             return np.asarray([]), None
+
+        configured_batch_size = os.getenv(
+            "SAMPLING_ZOO_DIRECT_INFERENCE_BATCH_SIZE",
+            "",
+        ).strip()
+        if configured_batch_size:
+            try:
+                batch_size = int(configured_batch_size)
+            except ValueError as error:
+                raise ValueError(
+                    "SAMPLING_ZOO_DIRECT_INFERENCE_BATCH_SIZE must be a positive integer"
+                ) from error
+            if batch_size < 1:
+                raise ValueError(
+                    "SAMPLING_ZOO_DIRECT_INFERENCE_BATCH_SIZE must be a positive integer"
+                )
 
         predictions: list[Any] = []
         probabilities: list[Any] = []
@@ -1278,10 +1252,7 @@ class EnsembleFoldBenchmarkExecutor:
 
         tuned_partitioner_config = self._tune_partitioner_config(partitioner_config, plan)
         tuned_partitioner_config["_validation_split_policy"] = (
-            "regression_quantile_stratified_v1"
-            if self.stratify_regression_validation
-            and dataset.problem_type == "regression"
-            else "sequential_holdout_v1"
+            "sequential_holdout_v1"
         )
         structure_cache_key = self._build_sampler_structure_cache_key(
             dataset=dataset,
@@ -1661,7 +1632,6 @@ class EnsembleFoldBenchmarkExecutor:
                 "em_refit_router",
                 "em_keep_best",
                 "validation_pruning",
-                "validation_pruning_min_relative_improvement",
                 "_validation_split_policy",
                 "_partition_cache_key",
             }
@@ -1734,21 +1704,7 @@ class EnsembleFoldBenchmarkExecutor:
                 "em_refit_router",
                 "em_keep_best",
                 "validation_pruning",
-                "validation_pruning_min_relative_improvement",
                 "_validation_split_policy",
-                # Routing geometry is rebuilt after restoring the cached
-                # embedding/clusters, so these settings do not belong to the
-                # expensive spectral-structure key.  They intentionally stay
-                # in the base-partition key because that cache stores the
-                # fitted partitioner, including its routing geometry.
-                "routing_representation",
-                "routing_metric",
-                "routing_kernel",
-                "routing_temperature",
-                "routing_shrinkage",
-                "routing_covariance_shrinkage",
-                "routing_min_scale",
-                "routing_min_prior",
                 "_partition_cache_key",
                 "_trained_partition_cache_key",
                 "structure_cache_key",
@@ -1803,21 +1759,6 @@ class EnsembleFoldBenchmarkExecutor:
                 "em_refit_router",
                 "em_keep_best",
                 "validation_pruning",
-                "validation_pruning_min_relative_improvement",
-                # These parameters only change how already-trained experts
-                # are combined at inference time.  Keeping them out of the
-                # trained-model key lets routing ablations reuse the exact
-                # same expert fits. The base-partition key remains sensitive
-                # to the fitted routing geometry; the spectral-structure key
-                # may reuse embeddings/clusters because geometry is rebuilt.
-                "routing_representation",
-                "routing_metric",
-                "routing_kernel",
-                "routing_temperature",
-                "routing_shrinkage",
-                "routing_covariance_shrinkage",
-                "routing_min_scale",
-                "routing_min_prior",
                 "_partition_cache_key",
                 "_trained_partition_cache_key",
                 "structure_cache_key",
@@ -2316,7 +2257,6 @@ class EnsembleChunkBenchmarkRunner:
         show_progress: bool = True,
         on_record: Optional[Callable[[Dict[str, Any]], None]] = None,
         resume_plan: ResumePlan | None = None,
-        stratify_regression_validation: bool = False,
     ) -> None:
         self.logger = logger or BenchmarkLogger()
         self.cv_folds = cv_folds
@@ -2332,7 +2272,6 @@ class EnsembleChunkBenchmarkRunner:
             seed=self.seed,
             show_progress=self.show_progress,
             resume_plan=self.resume_plan,
-            stratify_regression_validation=stratify_regression_validation,
         )
 
     def run_dataset(

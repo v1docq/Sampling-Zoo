@@ -8,6 +8,16 @@ build/
 .idea/
 mlruns/
 /examples/benchmark/results/
+/examples/benchmark/artifacts/
+/examples/benchmark/remote_results/
+/examples/benchmark/article_context/
+/examples/api_example/big_datasets_benchmark.ipynb
+/examples/api_example/dataset/
+/examples/api_example/dumps/
+/examples/api_example/experiment_results/
+/examples/benchmark_after_cutting_data_paths/
+/examples/benchmark_before_deleting_custom/
+/chat_dump.txt
 /examples/tmp/ywiki_publish_scripts_v2/wiki_out/assets/source/01.09.25.pptx
 /examples/tmp/ywiki_publish_scripts_v2/wiki_out/assets/source/01.12.25 .pptx
 /examples/tmp/ywiki_publish_scripts_v2/wiki_out/assets/source/03.11.25.pptx
@@ -256,3 +266,6 @@ mlruns/
 /examples/tmp/ywiki_publish_scripts_v2/wiki_out/assets/source/Отчёт_2-этап.docx
 /examples/tmp/outdated/wiki_pages_only_v1/zoloto/reports/отчёт_2-этап.md
 /examples/tmp/ywiki_publish_scripts_v2/wiki_out/zoloto/reports/отчёт_2-этап.md
+article
+reviews.txt
+cait_paper

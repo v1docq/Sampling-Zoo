@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-import pytest
 
 from sampling_zoo.core.utils.sampling_ensemble import SamplingEnsemble
 
@@ -23,7 +22,7 @@ class _CountingRegressor:
         return np.asarray(features.iloc[:, 0], dtype=float) + self.offset
 
 
-def test_conservative_pruning_keeps_full_ensemble_for_tiny_gain(monkeypatch) -> None:
+def test_forward_pruning_accepts_any_metric_improvement(monkeypatch) -> None:
     ensemble = SamplingEnsemble(
         problem="regression",
         partitioner_config={
@@ -63,13 +62,9 @@ def test_conservative_pruning_keeps_full_ensemble_for_tiny_gain(monkeypatch) -> 
         validation_metric="rmse",
     )
 
-    assert len(ensemble.models) == 2
-    assert ensemble.validation_diagnostics_["selection_policy"] == (
-        "forward_pruning_guard_kept_all_experts"
-    )
-    assert ensemble.validation_diagnostics_[
-        "pruning_relative_improvement"
-    ] == pytest.approx(0.001)
+    assert len(ensemble.models) == 1
+    assert ensemble.validation_diagnostics_["selection_policy"] == "forward_pruning"
+    assert "pruning_relative_improvement" not in ensemble.validation_diagnostics_
 
 
 def test_internal_batch_inference_uses_requested_batch_size_without_dropping_rows() -> None:

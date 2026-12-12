@@ -89,15 +89,6 @@ class SamplingEnsemble:
         self.validation_pruning = self._normalize_validation_pruning(
             self.partitioner_config.get('validation_pruning', True)
         )
-        self.validation_pruning_min_relative_improvement = (
-            self._normalize_nonnegative_float(
-                self.partitioner_config.get(
-                    'validation_pruning_min_relative_improvement',
-                    0.0,
-                ),
-                name='validation_pruning_min_relative_improvement',
-            )
-        )
         self.partition_model_mode = normalize_partition_model_mode(
             self.partitioner_config.get('partition_model_mode')
         )
@@ -153,13 +144,6 @@ class SamplingEnsemble:
             "validation_pruning must be a boolean or one of "
             "on/off, enabled/disabled"
         )
-
-    @staticmethod
-    def _normalize_nonnegative_float(value: Any, *, name: str) -> float:
-        normalized = float(value)
-        if not np.isfinite(normalized) or normalized < 0:
-            raise ValueError(f"{name} must be a finite non-negative number")
-        return normalized
 
     def _log(self, message: str) -> None:
         progress_write(message, enabled=self.show_progress)
@@ -276,7 +260,9 @@ class SamplingEnsemble:
             'budget_application',
             '_partition_cache_key',
             '_trained_partition_cache_key',
+            '_selection_prediction_cache_key',
             '_inference_prediction_cache_key',
+            '_validation_split_policy',
             'experiment_chunk_fraction',
             'experiment_scenario',
             'force_chunking',
@@ -1911,34 +1897,12 @@ class SamplingEnsemble:
             )
             return
 
-        full_models = list(self.models)
-        selected, best_score = self.select_best_models_forward(
+        _selected, best_score = self.select_best_models_forward(
             X_val=X_val,
             y_val=y_val,
             metric_is_better=metric_is_better,
             validation_metric=validation_metric,
         )
-
-        full_score = full_metrics.get(validation_metric)
-        threshold = self.validation_pruning_min_relative_improvement
-        relative_improvement = self._relative_metric_improvement(
-            candidate=best_score,
-            baseline=full_score,
-            metric_is_better=metric_is_better,
-        )
-        selection_policy = 'forward_pruning'
-        if (
-            len(selected) < len(full_models)
-            and relative_improvement < threshold
-        ):
-            self.models = full_models
-            best_score = full_score
-            selection_policy = 'forward_pruning_guard_kept_all_experts'
-            self._log(
-                "Forward pruning guard: keep all experts because relative "
-                f"improvement={relative_improvement:.6f} is below "
-                f"threshold={threshold:.6f}"
-            )
 
         reduced_metrics = self._evaluate_current_ensemble(X_val, y_val)
         self._log(f"Ensemble metrics after pruning: {reduced_metrics}")
@@ -1951,36 +1915,7 @@ class SamplingEnsemble:
             reduced_metrics=reduced_metrics,
             best_score=best_score,
             validation_metric=validation_metric,
-            selection_policy=selection_policy,
-        )
-
-        self.validation_diagnostics_.update({
-            'pruning_relative_improvement': float(relative_improvement),
-            'pruning_min_relative_improvement': float(threshold),
-            'pruning_candidate_model_count': int(len(selected)),
-            'pruning_full_model_count': int(len(full_models)),
-        })
-
-    @staticmethod
-    def _relative_metric_improvement(
-        *,
-        candidate: Any,
-        baseline: Any,
-        metric_is_better: Callable,
-    ) -> float:
-        if candidate is None or baseline is None:
-            return 0.0
-        candidate_value = float(candidate)
-        baseline_value = float(baseline)
-        if not (
-            np.isfinite(candidate_value)
-            and np.isfinite(baseline_value)
-            and metric_is_better(candidate_value, baseline_value)
-        ):
-            return 0.0
-        return float(
-            abs(candidate_value - baseline_value)
-            / max(abs(baseline_value), np.finfo(float).eps)
+            selection_policy='forward_pruning',
         )
 
     def _uses_moe_routing(self) -> bool:

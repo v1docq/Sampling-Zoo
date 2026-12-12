@@ -98,31 +98,100 @@ def test_pruning_and_selection_validation_splits_are_disjoint_and_seeded() -> No
     assert not X_train.equals(other_seed[0])
 
 
-def test_regression_validation_quantile_stratification_is_disjoint_and_reproducible() -> None:
+def test_regression_validation_holdout_uses_disjoint_sequential_halves() -> None:
     features = pd.DataFrame({"row_id": np.arange(1000)})
     target = pd.Series(np.geomspace(1.0, 1_000_000.0, 1000), name="target")
+
+    X_pruning, X_selection, y_pruning, y_selection = (
+        EnsembleFoldBenchmarkExecutor._split_validation_holdout(
+            features,
+            target,
+            max_rows_per_validation=300,
+        )
+    )
+
+    assert list(X_pruning["row_id"]) == list(range(300))
+    assert list(X_selection["row_id"]) == list(range(300, 600))
+    assert not set(X_pruning["row_id"]).intersection(X_selection["row_id"])
+    pd.testing.assert_series_equal(y_pruning, target.iloc[:300].reset_index(drop=True))
+    pd.testing.assert_series_equal(
+        y_selection,
+        target.iloc[300:600].reset_index(drop=True),
+    )
+
+
+def test_regression_validation_holdout_caps_each_half() -> None:
+    features = pd.DataFrame({"row_id": np.arange(1000)})
+    target = pd.Series(np.arange(1000), name="target")
+
+    X_pruning, X_selection, y_pruning, y_selection = (
+        EnsembleFoldBenchmarkExecutor._split_validation_holdout(
+            features,
+            target,
+            max_rows_per_validation=300,
+        )
+    )
+
+    assert len(X_pruning) == len(X_selection) == 300
+    assert len(y_pruning) == len(y_selection) == 300
+
+
+def test_regression_validation_holdout_assigns_single_row_to_pruning() -> None:
+    features = pd.DataFrame({"row_id": [0]})
+    target = pd.Series([1.0], name="target")
+
+    X_pruning, X_selection, y_pruning, y_selection = (
+        EnsembleFoldBenchmarkExecutor._split_validation_holdout(
+            features,
+            target,
+            max_rows_per_validation=300,
+        )
+    )
+
+    assert list(X_pruning["row_id"]) == [0]
+    assert X_selection.empty
+    assert list(y_pruning) == [1.0]
+    assert y_selection.empty
+
+
+def test_regression_validation_holdout_uses_all_available_pairs() -> None:
+    features = pd.DataFrame({"row_id": np.arange(9)})
+    target = pd.Series(np.arange(9), name="target")
+
+    X_pruning, X_selection, y_pruning, y_selection = (
+        EnsembleFoldBenchmarkExecutor._split_validation_holdout(
+            features,
+            target,
+            max_rows_per_validation=300,
+        )
+    )
+
+    assert len(X_pruning) == len(X_selection) == 4
+    assert len(y_pruning) == len(y_selection) == 4
+    assert list(X_pruning["row_id"]) == list(range(4))
+    assert list(X_selection["row_id"]) == list(range(4, 8))
+
+
+def test_regression_validation_holdout_is_deterministic() -> None:
+    features = pd.DataFrame({"row_id": np.arange(1000)})
+    target = pd.Series(np.arange(1000), name="target")
 
     first = EnsembleFoldBenchmarkExecutor._split_validation_holdout(
         features,
         target,
         max_rows_per_validation=300,
-        random_state=17,
-        stratify_regression=True,
     )
     repeated = EnsembleFoldBenchmarkExecutor._split_validation_holdout(
         features,
         target,
         max_rows_per_validation=300,
-        random_state=17,
-        stratify_regression=True,
     )
 
-    X_pruning, X_selection, y_pruning, y_selection = first
-    assert len(X_pruning) == len(X_selection) == 300
-    assert not set(X_pruning["row_id"]).intersection(X_selection["row_id"])
-    pd.testing.assert_frame_equal(X_pruning, repeated[0])
-    pd.testing.assert_frame_equal(X_selection, repeated[1])
-    assert abs(float(np.log(y_pruning).mean() - np.log(y_selection).mean())) < 0.02
+    for first_part, repeated_part in zip(first, repeated):
+        if isinstance(first_part, pd.DataFrame):
+            pd.testing.assert_frame_equal(first_part, repeated_part)
+        else:
+            pd.testing.assert_series_equal(first_part, repeated_part)
 
 
 def test_trained_partition_cache_key_reuses_models_across_aggregation_modes() -> None:
@@ -222,8 +291,8 @@ def test_trained_partition_cache_key_reuses_models_across_aggregation_modes() ->
 
     assert voting_key == routed_key
     assert voting_key == no_pruning_key
-    assert voting_key == conservative_pruning_key
-    assert voting_key == softened_routing_key
+    assert voting_key != conservative_pruning_key
+    assert voting_key != softened_routing_key
     assert voting_key != different_budget_key
     assert voting_key != different_model_key
     assert refinement_key is None
@@ -465,7 +534,7 @@ def test_sampler_structure_cache_key_reuses_clustering_across_budgets() -> None:
     )
 
     assert small_budget_key == large_budget_key
-    assert small_budget_key == softened_routing_key
+    assert small_budget_key != softened_routing_key
     assert before_partition_key is None
 
 

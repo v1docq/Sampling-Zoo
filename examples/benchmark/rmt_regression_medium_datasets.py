@@ -113,7 +113,7 @@ class RMTRegressionExperimentConfig:
     output_dir: str | Path | None = None
     resume_from: str | Path | None = None
     resume_policy: str = ResumePolicy.RETRY_FAILED.value
-    stratify_regression_validation: bool = False
+    include_full_dataset: bool = True
     tabpfn_finetune_config: TabPFNFinetuneConfig | Mapping[str, Any] = field(
         default_factory=TabPFNFinetuneConfig
     )
@@ -440,9 +440,6 @@ class RMTRegressionExperimentOrchestrator:
                 if self.resume_session is None
                 else self.resume_session.plan
             ),
-            stratify_regression_validation=(
-                self.config.stratify_regression_validation
-            ),
         )
         self.benchmark_runner = runner
         return runner
@@ -508,6 +505,12 @@ class RMTRegressionExperimentOrchestrator:
             show_progress=self.config.show_progress,
             router_modes=self.config.router_modes,
         )
+        if not self.config.include_full_dataset:
+            configs = {
+                name: value
+                for name, value in configs.items()
+                if not name.startswith("full_dataset")
+            }
         return normalize_strategy_grid(configs)
 
     def _make_model_pool(self) -> dict[str, Any]:

@@ -362,6 +362,23 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--max-train-rows", type=int, default=300_000)
     parser.add_argument("--n-partitions", type=int, default=5)
     parser.add_argument(
+        "--direct-only",
+        action="store_true",
+        help=(
+            "Run only the single-context direct reference. Big scale only; "
+            "use --full-dataset-budget to set its row-budget fraction."
+        ),
+    )
+    parser.add_argument(
+        "--full-dataset-budget",
+        type=float,
+        default=1.0,
+        help=(
+            "Row-budget fraction for the big-scale direct reference. "
+            "Defaults to 1.0."
+        ),
+    )
+    parser.add_argument(
         "--skip-full-baseline",
         action="store_true",
         help="Omit the direct full-dataset baseline for memory-limited big-data runs.",
@@ -406,10 +423,10 @@ def _worker(args: argparse.Namespace, seed: int) -> Path:
     tasks, budgets, strategies, ensembles, routers = _defaults(args.scale)
     output_dir = args.output_dir.resolve() / f"seed_{seed}"
     selected_tasks = tuple(args.tasks or tasks)
-    selected_budgets = tuple(args.budgets or budgets)
-    selected_strategies = tuple(args.strategies or strategies)
-    selected_ensembles = tuple(args.ensemble_methods or ensembles)
-    selected_routers = tuple(args.router_modes or routers)
+    selected_budgets = () if args.direct_only else tuple(args.budgets or budgets)
+    selected_strategies = () if args.direct_only else tuple(args.strategies or strategies)
+    selected_ensembles = () if args.direct_only else tuple(args.ensemble_methods or ensembles)
+    selected_routers = () if args.direct_only else tuple(args.router_modes or routers)
     selected_models = tuple(args.models or ("tabpfn", "tabicl"))
 
     resume_from = None
@@ -442,6 +459,7 @@ def _worker(args: argparse.Namespace, seed: int) -> Path:
                 else None
             ),
             include_full_dataset=not args.skip_full_baseline,
+            full_dataset_budget_ratio=args.full_dataset_budget,
             routing_settings=routing_settings,
             routing_profiles=(
                 tuple(args.routing_profiles) if args.routing_profiles else None
@@ -456,9 +474,6 @@ def _worker(args: argparse.Namespace, seed: int) -> Path:
                 tuple(args.target_contrast_weights)
                 if args.target_contrast_weights
                 else None
-            ),
-            stratify_regression_validation=(
-                args.stratify_regression_validation
             ),
         )
         return BigValidationOrchestrator(config).run()
@@ -476,6 +491,7 @@ def _worker(args: argparse.Namespace, seed: int) -> Path:
         show_progress=not args.no_progress,
         output_dir=str(output_dir),
         resume_from=resume_from,
+        include_full_dataset=not args.skip_full_baseline,
     )
     return MediumOrchestrator(config).run()
 
@@ -537,6 +553,9 @@ def _parent(args: argparse.Namespace) -> Path:
             command.append("--no-progress")
         if args.skip_full_baseline:
             command.append("--skip-full-baseline")
+        if args.direct_only:
+            command.append("--direct-only")
+        command.extend(("--full-dataset-budget", str(args.full_dataset_budget)))
         if args.stratify_regression_validation:
             command.append("--stratify-regression-validation")
         environment = os.environ.copy()
@@ -704,6 +723,14 @@ def build_multiseed_report(root: Path) -> None:
 
 def main() -> Path:
     args = _parse_args()
+    if not 0 < args.full_dataset_budget <= 1:
+        raise ValueError("--full-dataset-budget must be in (0, 1]")
+    if args.direct_only and args.scale != "big":
+        raise ValueError("--direct-only is currently supported only for --scale big")
+    if args.direct_only and args.skip_full_baseline:
+        raise ValueError("--direct-only cannot be combined with --skip-full-baseline")
+    if args.scale != "big" and args.full_dataset_budget != 1.0:
+        raise ValueError("--full-dataset-budget is currently supported only for --scale big")
     if args.worker_seed is not None:
         os.environ["SAMPLING_ZOO_DISK_CACHE_DIR"] = str(
             (args.disk_cache_dir or (args.output_dir / "cache")).resolve()
