@@ -269,3 +269,7 @@ mlruns/
 article
 reviews.txt
 cait_paper
+
+# Strategy-pool research: bench scripts, logs, reports and run artefacts (~40 GB)
+# are kept only in branch strategy_pool_research / locally.
+/research/
