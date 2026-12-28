@@ -47,7 +47,12 @@ class FeatureBasedClusteringSampler(BaseSampler, HierarchicalStratifiedMixin):
 
         # Масштабирование признаков
         if isinstance(features, pd.DataFrame):
-            features = features.apply(pd.to_numeric, errors='ignore')
+            features = features.copy()
+            for column in features.columns:
+                try:
+                    features[column] = pd.to_numeric(features[column])
+                except (TypeError, ValueError):
+                    pass
             features = features.select_dtypes(include=[np.number])
             features = features.fillna(features.mean())
 
@@ -58,7 +63,12 @@ class FeatureBasedClusteringSampler(BaseSampler, HierarchicalStratifiedMixin):
             features_scaled = CLUSTERING_MODELS['pca'](n_components=50).fit_transform(features_scaled)
 
         # Кластеризация
-        self.clusterer = CLUSTERING_MODELS[self.method](**self.clustering_params)
+        clustering_params = dict(self.clustering_params)
+        if self.method == 'kmeans':
+            clustering_params.setdefault('n_clusters', self.n_clusters)
+            clustering_params.setdefault('random_state', self.random_state)
+            clustering_params.setdefault('n_init', 'auto')
+        self.clusterer = CLUSTERING_MODELS[self.method](**clustering_params)
         cluster_labels = self.clusterer.fit_predict(features_scaled)
 
         # Создание разделов

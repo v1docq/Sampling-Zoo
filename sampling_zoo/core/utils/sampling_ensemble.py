@@ -254,6 +254,7 @@ class SamplingEnsemble:
             'model',
             'problem',
             'ensemble_method',
+            'validation_pruning',
             'load_filename',
             'save_filename',
             'budget_ratio',
@@ -316,6 +317,13 @@ class SamplingEnsemble:
         allowed_by_strategy = {
             'feature_clustering': {'n_partitions', 'method', 'feature_engineering', 'random_state'},
             'random': {'n_partitions', 'random_state', 'chunks_percent'},
+            'hdbscan': {
+                'min_cluster_size',
+                'one_cluster',
+                'prob_threshold',
+                'all_points',
+                'random_state',
+            },
         }
         allowed_keys = allowed_by_strategy.get(strategy_name)
         if allowed_keys is not None:
@@ -414,11 +422,11 @@ class SamplingEnsemble:
         features: pd.DataFrame,
         target: pd.Series,
     ) -> Dict[str, Any]:
-        if strategy_name in ['difficulty', 'uncertainty']:
+        if strategy_name in ['difficulty', 'uncertainty', 'balance', 'advanced_stratified']:
             return self._fit_supervised_partitioner(partitioner, features, target)
         if strategy_name == 'rmt_contraction':
             return self._fit_target_aware_partitioner(partitioner, features, target)
-        if strategy_name.__contains__('stratified'):
+        if strategy_name in {'stratified', 'regression_stratified'}:
             return self._fit_stratified_partitioner(partitioner, features, target)
         return self._fit_standard_partitioner(partitioner, features, target)
 
@@ -443,9 +451,17 @@ class SamplingEnsemble:
 
     @staticmethod
     def _fit_stratified_partitioner(partitioner: Any, features: pd.DataFrame, target: pd.Series) -> Dict[str, Any]:
-        features['target'] = target
-        partitioner.fit(data=features, target=features.columns.to_list(), data_target=features['target'])
-        partitions = partitioner.get_partitions(features, target=features['target'])
+        partition_features = features.copy()
+        partition_features['target'] = target
+        partitioner.fit(
+            data=partition_features,
+            target=partition_features.columns.to_list(),
+            data_target=partition_features['target'],
+        )
+        partitions = partitioner.get_partitions(
+            partition_features,
+            target=partition_features['target'],
+        )
         for chunk in partitions:
             del partitions[chunk]['feature']['target']
         return partitions

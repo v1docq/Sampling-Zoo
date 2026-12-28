@@ -163,6 +163,7 @@ class RegressionStratifiedSampler(BaseSampler, HierarchicalStratifiedMixin):
             n_bins: int = 5,
             encode: str = "ordinal",
             strategy: str = "quantile",
+            binning_strategy: Optional[str] = None,
             n_partitions: int = 5,
             random_state: int = 42,
             use_advanced: bool = True,
@@ -177,7 +178,7 @@ class RegressionStratifiedSampler(BaseSampler, HierarchicalStratifiedMixin):
         self.binning_model = RegressionStratifiedBinning(n_partitions=n_partitions, random_state=random_state)
         self.n_bins = n_bins
         self.encode = encode
-        self.strategy = strategy
+        self.strategy = binning_strategy or strategy
         self.use_advanced = use_advanced
         self.partitions: Dict[str, np.ndarray] = {}
         self.bin_edges_: Optional[np.ndarray] = None
