@@ -226,6 +226,29 @@ def test_tabpfn_cpu_limit_override_is_opt_in(monkeypatch) -> None:
     assert benchmark_models._make_tabpfn_kwargs(seed=1)["ignore_pretraining_limits"] is True
 
 
+def test_tabpfn_estimator_count_can_be_overridden_by_environment(monkeypatch) -> None:
+    monkeypatch.setattr(benchmark_models, "torch", _FakeTorch(cuda_available=False))
+    monkeypatch.setenv("TABPFN_N_ESTIMATORS", "2")
+
+    assert benchmark_models._make_tabpfn_kwargs(seed=1)["n_estimators"] == 2
+    assert benchmark_models._make_tabpfn_kwargs(seed=1, n_estimators=7)["n_estimators"] == 7
+
+    monkeypatch.setenv("TABPFN_N_ESTIMATORS", "0")
+    with pytest.raises(ValueError, match="positive integer"):
+        benchmark_models._make_tabpfn_kwargs(seed=1)
+
+
+def test_tabpfn_cuda_limit_override_requires_explicit_cuda_opt_in(monkeypatch) -> None:
+    monkeypatch.setattr(benchmark_models, "torch", _FakeTorch(cuda_available=True))
+    monkeypatch.setenv("TABPFN_IGNORE_PRETRAINING_LIMITS", "1")
+    monkeypatch.delenv("TABPFN_IGNORE_PRETRAINING_LIMITS_ON_CUDA", raising=False)
+
+    assert "ignore_pretraining_limits" not in benchmark_models._make_tabpfn_kwargs(seed=1)
+
+    monkeypatch.setenv("TABPFN_IGNORE_PRETRAINING_LIMITS_ON_CUDA", "1")
+    assert benchmark_models._make_tabpfn_kwargs(seed=1)["ignore_pretraining_limits"] is True
+
+
 def test_model_pool_preserves_legacy_random_forest_parallelism() -> None:
     model = benchmark_models.make_model_pool(
         model_names=("random_forest",),

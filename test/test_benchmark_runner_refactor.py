@@ -59,6 +59,141 @@ def _tiny_regression_dataset() -> RawDatasetBundle:
     )
 
 
+def test_pruning_and_selection_validation_splits_are_disjoint_and_seeded() -> None:
+    features = pd.DataFrame({"row_id": np.arange(100), "value": np.arange(100) * 0.5})
+    target = pd.Series(np.arange(100, dtype=float), name="target")
+
+    first = EnsembleFoldBenchmarkExecutor._split_small_train_val(
+        X_train=features,
+        y_train=target,
+        problem_type="regression",
+        random_state=43,
+    )
+    repeated = EnsembleFoldBenchmarkExecutor._split_small_train_val(
+        X_train=features,
+        y_train=target,
+        problem_type="regression",
+        random_state=43,
+    )
+    other_seed = EnsembleFoldBenchmarkExecutor._split_small_train_val(
+        X_train=features,
+        y_train=target,
+        problem_type="regression",
+        random_state=124,
+    )
+
+    X_train, X_pruning, X_selection, *_targets = first
+    train_ids = set(X_train["row_id"])
+    pruning_ids = set(X_pruning["row_id"])
+    selection_ids = set(X_selection["row_id"])
+    assert not train_ids.intersection(pruning_ids)
+    assert not train_ids.intersection(selection_ids)
+    assert not pruning_ids.intersection(selection_ids)
+    assert train_ids | pruning_ids | selection_ids == set(range(100))
+    assert len(X_train) == 75
+    assert len(X_pruning) + len(X_selection) == 25
+    pd.testing.assert_frame_equal(X_train, repeated[0])
+    pd.testing.assert_frame_equal(X_pruning, repeated[1])
+    pd.testing.assert_frame_equal(X_selection, repeated[2])
+    assert not X_train.equals(other_seed[0])
+
+
+def test_regression_validation_holdout_uses_disjoint_sequential_halves() -> None:
+    features = pd.DataFrame({"row_id": np.arange(1000)})
+    target = pd.Series(np.geomspace(1.0, 1_000_000.0, 1000), name="target")
+
+    X_pruning, X_selection, y_pruning, y_selection = (
+        EnsembleFoldBenchmarkExecutor._split_validation_holdout(
+            features,
+            target,
+            max_rows_per_validation=300,
+        )
+    )
+
+    assert list(X_pruning["row_id"]) == list(range(300))
+    assert list(X_selection["row_id"]) == list(range(300, 600))
+    assert not set(X_pruning["row_id"]).intersection(X_selection["row_id"])
+    pd.testing.assert_series_equal(y_pruning, target.iloc[:300].reset_index(drop=True))
+    pd.testing.assert_series_equal(
+        y_selection,
+        target.iloc[300:600].reset_index(drop=True),
+    )
+
+
+def test_regression_validation_holdout_caps_each_half() -> None:
+    features = pd.DataFrame({"row_id": np.arange(1000)})
+    target = pd.Series(np.arange(1000), name="target")
+
+    X_pruning, X_selection, y_pruning, y_selection = (
+        EnsembleFoldBenchmarkExecutor._split_validation_holdout(
+            features,
+            target,
+            max_rows_per_validation=300,
+        )
+    )
+
+    assert len(X_pruning) == len(X_selection) == 300
+    assert len(y_pruning) == len(y_selection) == 300
+
+
+def test_regression_validation_holdout_assigns_single_row_to_pruning() -> None:
+    features = pd.DataFrame({"row_id": [0]})
+    target = pd.Series([1.0], name="target")
+
+    X_pruning, X_selection, y_pruning, y_selection = (
+        EnsembleFoldBenchmarkExecutor._split_validation_holdout(
+            features,
+            target,
+            max_rows_per_validation=300,
+        )
+    )
+
+    assert list(X_pruning["row_id"]) == [0]
+    assert X_selection.empty
+    assert list(y_pruning) == [1.0]
+    assert y_selection.empty
+
+
+def test_regression_validation_holdout_uses_all_available_pairs() -> None:
+    features = pd.DataFrame({"row_id": np.arange(9)})
+    target = pd.Series(np.arange(9), name="target")
+
+    X_pruning, X_selection, y_pruning, y_selection = (
+        EnsembleFoldBenchmarkExecutor._split_validation_holdout(
+            features,
+            target,
+            max_rows_per_validation=300,
+        )
+    )
+
+    assert len(X_pruning) == len(X_selection) == 4
+    assert len(y_pruning) == len(y_selection) == 4
+    assert list(X_pruning["row_id"]) == list(range(4))
+    assert list(X_selection["row_id"]) == list(range(4, 8))
+
+
+def test_regression_validation_holdout_is_deterministic() -> None:
+    features = pd.DataFrame({"row_id": np.arange(1000)})
+    target = pd.Series(np.arange(1000), name="target")
+
+    first = EnsembleFoldBenchmarkExecutor._split_validation_holdout(
+        features,
+        target,
+        max_rows_per_validation=300,
+    )
+    repeated = EnsembleFoldBenchmarkExecutor._split_validation_holdout(
+        features,
+        target,
+        max_rows_per_validation=300,
+    )
+
+    for first_part, repeated_part in zip(first, repeated):
+        if isinstance(first_part, pd.DataFrame):
+            pd.testing.assert_frame_equal(first_part, repeated_part)
+        else:
+            pd.testing.assert_series_equal(first_part, repeated_part)
+
+
 def test_trained_partition_cache_key_reuses_models_across_aggregation_modes() -> None:
     dataset = _tiny_regression_dataset()
     fold = FoldSplit(
@@ -127,9 +262,37 @@ def test_trained_partition_cache_key_reuses_models_across_aggregation_modes() ->
         },
         model_name="tabpfn",
     )
+    conservative_pruning_key = (
+        EnsembleFoldBenchmarkExecutor._build_trained_partition_cache_key(
+            dataset=dataset,
+            fold=fold,
+            partitioner_config={
+                **base_config,
+                "ensemble_method": "voting",
+                "validation_pruning_min_relative_improvement": 0.005,
+            },
+            model_name="tabpfn",
+        )
+    )
+    softened_routing_key = EnsembleFoldBenchmarkExecutor._build_trained_partition_cache_key(
+        dataset=dataset,
+        fold=fold,
+        partitioner_config={
+            **base_config,
+            "ensemble_method": "routed_weighted",
+            "router": "spectral",
+            "routing_temperature": 4.0,
+            "routing_shrinkage": 0.2,
+            "routing_covariance_shrinkage": 0.3,
+            "structure_cache_key": "routing-geometry-only",
+        },
+        model_name="tabpfn",
+    )
 
     assert voting_key == routed_key
     assert voting_key == no_pruning_key
+    assert voting_key != conservative_pruning_key
+    assert voting_key != softened_routing_key
     assert voting_key != different_budget_key
     assert voting_key != different_model_key
     assert refinement_key is None
@@ -251,6 +414,39 @@ def test_partition_cache_has_lru_bound(monkeypatch) -> None:
     SamplingEnsemble._PARTITION_CACHE_ORDER.clear()
 
 
+def test_base_partition_cache_can_be_restored_from_disk(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("SAMPLING_ZOO_DISK_CACHE_DIR", str(tmp_path))
+    SamplingEnsemble._PARTITION_CACHE.clear()
+    SamplingEnsemble._PARTITION_CACHE_ORDER.clear()
+    config = {
+        "strategy": "difficulty",
+        "_partition_cache_key": "persistent-partitions",
+    }
+    writer = SamplingEnsemble(
+        problem="regression",
+        partitioner_config=config,
+        model_factory=lambda: Ridge(),
+        show_progress=False,
+    )
+    writer._store_cached_base_partitions(
+        {"chunk_0": np.asarray([1, 3, 5], dtype=int)}
+    )
+
+    SamplingEnsemble._PARTITION_CACHE.clear()
+    SamplingEnsemble._PARTITION_CACHE_ORDER.clear()
+    reader = SamplingEnsemble(
+        problem="regression",
+        partitioner_config=config,
+        model_factory=lambda: Ridge(),
+        show_progress=False,
+    )
+
+    restored = reader._load_cached_base_partitions()
+
+    assert reader.partition_cache_status_ == "disk_hit"
+    assert np.array_equal(restored["chunk_0"], np.asarray([1, 3, 5]))
+
+
 def test_trained_partition_cache_rejects_empty_entries() -> None:
     SamplingEnsemble._TRAINED_PARTITION_CACHE.clear()
     SamplingEnsemble._TRAINED_PARTITION_CACHE_ORDER.clear()
@@ -315,6 +511,18 @@ def test_sampler_structure_cache_key_reuses_clustering_across_budgets() -> None:
             "router": "spectral",
         },
     )
+    softened_routing_key = EnsembleFoldBenchmarkExecutor._build_sampler_structure_cache_key(
+        dataset=dataset,
+        fold=fold,
+        partitioner_config={
+            **base_config,
+            "budget_ratio": 0.5,
+            "ensemble_method": "routed_weighted",
+            "router": "spectral",
+            "routing_temperature": 4.0,
+            "routing_shrinkage": 0.2,
+        },
+    )
     before_partition_key = EnsembleFoldBenchmarkExecutor._build_sampler_structure_cache_key(
         dataset=dataset,
         fold=fold,
@@ -326,6 +534,7 @@ def test_sampler_structure_cache_key_reuses_clustering_across_budgets() -> None:
     )
 
     assert small_budget_key == large_budget_key
+    assert small_budget_key != softened_routing_key
     assert before_partition_key is None
 
 

@@ -121,7 +121,8 @@ class TensorEnergySampler(SpectralSamplerBase):
         
         n_total_options = flat_probs.shape[0]
         
-        flat_indices = np.random.choice(
+        rng = np.random.default_rng(self.random_state)  # seeded (was the global np.random state)
+        flat_indices = rng.choice(
             n_total_options,
             size=self.sample_size,
             p=flat_probs,

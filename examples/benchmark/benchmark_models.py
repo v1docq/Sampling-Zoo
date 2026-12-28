@@ -272,17 +272,39 @@ def _load_tabicl_classes() -> tuple[Any, Any]:
     return TabICLClassifier, TabICLRegressor
 
 
-def _make_tabpfn_kwargs(seed: int, n_estimators: int = 12) -> Dict[str, Any]:
+def _tabpfn_n_estimators(default: int = 12) -> int:
+    raw_value = os.getenv("TABPFN_N_ESTIMATORS")
+    if raw_value is None or not raw_value.strip():
+        return default
+    try:
+        value = int(raw_value)
+    except ValueError as error:
+        raise ValueError("TABPFN_N_ESTIMATORS must be a positive integer") from error
+    if value < 1:
+        raise ValueError("TABPFN_N_ESTIMATORS must be a positive integer")
+    return value
+
+
+def _make_tabpfn_kwargs(seed: int, n_estimators: int | None = None) -> Dict[str, Any]:
     device = _resolve_tabpfn_device()
+    effective_n_estimators = (
+        _tabpfn_n_estimators() if n_estimators is None else int(n_estimators)
+    )
     kwargs: Dict[str, Any] = {
-        "n_estimators": n_estimators,
+        "n_estimators": effective_n_estimators,
         "device": device,
         "random_state": seed,
     }
-    if device == "cpu" and (
+    allow_large_cpu_context = device == "cpu" and (
         _env_flag_enabled("TABPFN_ALLOW_CPU_LARGE_DATASET")
         or _env_flag_enabled("TABPFN_IGNORE_PRETRAINING_LIMITS")
-    ):
+    )
+    allow_large_cuda_context = (
+        device.startswith("cuda")
+        and _env_flag_enabled("TABPFN_IGNORE_PRETRAINING_LIMITS")
+        and _env_flag_enabled("TABPFN_IGNORE_PRETRAINING_LIMITS_ON_CUDA")
+    )
+    if allow_large_cpu_context or allow_large_cuda_context:
         kwargs["ignore_pretraining_limits"] = True
     return kwargs
 

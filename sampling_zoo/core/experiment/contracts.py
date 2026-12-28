@@ -187,6 +187,7 @@ class FoldContract:
     n_train: int
     n_val: int
     n_test: int
+    n_selection_val: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return _drop_none(self.__dict__)

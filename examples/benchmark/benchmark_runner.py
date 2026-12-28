@@ -7,6 +7,8 @@ from time import perf_counter
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 import sys
 import gc
+import os
+import resource
 
 import numpy as np
 import pandas as pd
@@ -318,6 +320,8 @@ class FoldSplit:
     y_train: Any
     y_val: Any
     y_test: Any
+    X_selection_val: Any = None
+    y_selection_val: Any = None
 
 
 @dataclass(frozen=True)
@@ -519,6 +523,7 @@ class EnsembleFoldBenchmarkExecutor:
         model_factory: Callable[[], Any],
         fold: FoldSplit,
     ) -> dict[str, Any]:
+        self._reset_accelerator_peak_memory()
         plan = self._build_execution_plan(partitioner_config, train_size=len(fold.y_train))
         event_details = {
             "dataset": dataset.name,
@@ -543,7 +548,12 @@ class EnsembleFoldBenchmarkExecutor:
                     fold_stage.update(1)
 
                     with self.logger.stage("fold.dataframe_preparation", **event_details):
-                        X_train_df, X_val_df, X_test_df = self._ensure_fold_dataframes(dataset, fold)
+                        (
+                            X_train_df,
+                            X_val_df,
+                            X_selection_val_df,
+                            X_test_df,
+                        ) = self._ensure_fold_dataframes(dataset, fold)
                     fold_stage.update(1)
 
                     if plan.use_direct_model:
@@ -556,6 +566,7 @@ class EnsembleFoldBenchmarkExecutor:
                             fold=fold,
                             plan=plan,
                             X_train_df=X_train_df,
+                            X_selection_val_df=X_selection_val_df,
                             X_test_df=X_test_df,
                             fold_stage=fold_stage,
                         )
@@ -570,6 +581,7 @@ class EnsembleFoldBenchmarkExecutor:
                         plan=plan,
                         X_train_df=X_train_df,
                         X_val_df=X_val_df,
+                        X_selection_val_df=X_selection_val_df,
                         X_test_df=X_test_df,
                         fold_stage=fold_stage,
                     )
@@ -584,6 +596,46 @@ class EnsembleFoldBenchmarkExecutor:
                 error=ex,
             )
 
+    @staticmethod
+    def _reset_accelerator_peak_memory() -> None:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
+        except Exception:
+            return
+
+    @staticmethod
+    def _resource_diagnostics() -> dict[str, Any]:
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        max_rss = float(usage.ru_maxrss)
+        diagnostics: dict[str, Any] = {
+            "process_max_rss_bytes": int(
+                max_rss if sys.platform == "darwin" else max_rss * 1024.0
+            ),
+            "process_user_cpu_sec": float(usage.ru_utime),
+            "process_system_cpu_sec": float(usage.ru_stime),
+        }
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                diagnostics.update(
+                    {
+                        "cuda_device": str(torch.cuda.get_device_name()),
+                        "cuda_peak_allocated_bytes": int(
+                            torch.cuda.max_memory_allocated()
+                        ),
+                        "cuda_peak_reserved_bytes": int(
+                            torch.cuda.max_memory_reserved()
+                        ),
+                    }
+                )
+        except Exception:
+            pass
+        return diagnostics
+
     def _openml_fold(
         self,
         dataset: OpenMLRawDatasetBundle,
@@ -592,13 +644,31 @@ class EnsembleFoldBenchmarkExecutor:
         if openml_split_data is None:
             openml_split_data = dataset.load_split_data(show_progress=self.show_progress)
         X_train_full, y_train_full, X_test, y_test, _, _, _ = openml_split_data
-        X_train, X_val, y_train, y_val = self._prepare_train_val_for_execution(
+        (
+            X_train,
+            X_val,
+            X_selection_val,
+            y_train,
+            y_val,
+            y_selection_val,
+        ) = self._prepare_train_val_for_execution(
             X_train_full=X_train_full,
             y_train_full=y_train_full,
             problem_type=dataset.problem_type,
             random_state=self.seed + 1,
         )
-        return FoldSplit(1, "split_1", X_train, X_val, X_test, y_train, y_val, y_test)
+        return FoldSplit(
+            1,
+            "split_1",
+            X_train,
+            X_val,
+            X_test,
+            y_train,
+            y_val,
+            y_test,
+            X_selection_val,
+            y_selection_val,
+        )
 
     def _local_cv_fold(
         self,
@@ -611,13 +681,31 @@ class EnsembleFoldBenchmarkExecutor:
         y_train_full = dataset.y.iloc[train_idx].reset_index(drop=True)
         X_test = dataset.X.iloc[test_idx].reset_index(drop=True)
         y_test = dataset.y.iloc[test_idx].reset_index(drop=True)
-        X_train, X_val, y_train, y_val = self._prepare_train_val_for_execution(
+        (
+            X_train,
+            X_val,
+            X_selection_val,
+            y_train,
+            y_val,
+            y_selection_val,
+        ) = self._prepare_train_val_for_execution(
             X_train_full=X_train_full,
             y_train_full=y_train_full,
             problem_type=dataset.problem_type,
             random_state=self.seed + fold_idx,
         )
-        return FoldSplit(fold_idx, f"fold_{fold_idx}", X_train, X_val, X_test, y_train, y_val, y_test)
+        return FoldSplit(
+            fold_idx,
+            f"fold_{fold_idx}",
+            X_train,
+            X_val,
+            X_test,
+            y_train,
+            y_val,
+            y_test,
+            X_selection_val,
+            y_selection_val,
+        )
 
     def _prepare_train_val_for_execution(
         self,
@@ -625,15 +713,15 @@ class EnsembleFoldBenchmarkExecutor:
         y_train_full: Any,
         problem_type: str,
         random_state: int,
-    ) -> tuple[Any, Any, Any, Any]:
+    ) -> tuple[Any, Any, Any, Any, Any, Any]:
         if len(y_train_full) < 20000:
             X_train = X_train_full.reset_index(drop=True) if isinstance(X_train_full, pd.DataFrame) else X_train_full
             y_train = y_train_full.reset_index(drop=True) if isinstance(y_train_full, pd.Series) else y_train_full
             X_val = X_train.iloc[0:0].copy() if isinstance(X_train, pd.DataFrame) else X_train[:0]
             y_val = y_train.iloc[0:0].copy() if isinstance(y_train, pd.Series) else y_train[:0]
-            return X_train, X_val, y_train, y_val
+            return X_train, X_val, X_val.copy(), y_train, y_val, y_val.copy()
 
-        X_train, _, X_val, y_train, _, y_val = self.loader.prepare_train_val_test_balanced(
+        X_train, _, X_validation_holdout, y_train, _, y_validation_holdout = self.loader.prepare_train_val_test_balanced(
             X_train_full,
             y_train_full,
             test_size=0.2,
@@ -642,10 +730,60 @@ class EnsembleFoldBenchmarkExecutor:
             problem=problem_type,
             random_state=random_state,
         )
-        if len(y_val) > 12000:
-            X_val = X_val.iloc[:12000] if isinstance(X_val, pd.DataFrame) else X_val[:12000]
-            y_val = y_val.iloc[:12000] if isinstance(y_val, pd.Series) else y_val[:12000]
-        return X_train, X_val, y_train, y_val
+        X_val, X_selection_val, y_val, y_selection_val = (
+            self._split_validation_holdout(
+                X_validation_holdout,
+                y_validation_holdout,
+                max_rows_per_validation=12000,
+            )
+        )
+        return (
+            X_train,
+            X_val,
+            X_selection_val,
+            y_train,
+            y_val,
+            y_selection_val,
+        )
+
+    @staticmethod
+    def _split_validation_holdout(
+        X_holdout: Any,
+        y_holdout: Any,
+        *,
+        max_rows_per_validation: int,
+    ) -> tuple[Any, Any, Any, Any]:
+        """Split one seed-dependent holdout into pruning and selection sets.
+
+        The training rows stay identical to the previous 80/20 protocol.  For
+        large tasks each validation set is capped independently; for smaller
+        holdouts the rows are divided evenly so the two roles never overlap.
+        """
+
+        n_rows = len(y_holdout)
+        if n_rows < 2:
+            empty = np.asarray([], dtype=int)
+            return (
+                EnsembleFoldBenchmarkExecutor._take_rows(X_holdout, np.arange(n_rows)),
+                EnsembleFoldBenchmarkExecutor._take_rows(X_holdout, empty),
+                EnsembleFoldBenchmarkExecutor._take_rows(y_holdout, np.arange(n_rows)),
+                EnsembleFoldBenchmarkExecutor._take_rows(y_holdout, empty),
+            )
+        per_set = min(int(max_rows_per_validation), n_rows // 2)
+        pruning_indices = np.arange(per_set, dtype=int)
+        selection_indices = np.arange(per_set, per_set * 2, dtype=int)
+        return (
+            EnsembleFoldBenchmarkExecutor._take_rows(X_holdout, pruning_indices),
+            EnsembleFoldBenchmarkExecutor._take_rows(X_holdout, selection_indices),
+            EnsembleFoldBenchmarkExecutor._take_rows(y_holdout, pruning_indices),
+            EnsembleFoldBenchmarkExecutor._take_rows(y_holdout, selection_indices),
+        )
+
+    @staticmethod
+    def _take_rows(value: Any, indices: np.ndarray) -> Any:
+        if isinstance(value, (pd.DataFrame, pd.Series)):
+            return value.iloc[indices].reset_index(drop=True)
+        return value[indices]
 
     def _build_execution_plan(self, partitioner_config: Mapping[str, Any], train_size: int) -> FoldExecutionPlan:
         force_chunking = bool(partitioner_config.get("force_chunking", False))
@@ -682,11 +820,28 @@ class EnsembleFoldBenchmarkExecutor:
         partitioner_config: Mapping[str, Any],
         fold: FoldSplit,
     ) -> FoldSplit:
-        if not bool(partitioner_config.get("force_chunking", False)) or len(fold.y_val) > 0:
+        selection_size = (
+            0
+            if fold.y_selection_val is None
+            else len(fold.y_selection_val)
+        )
+        if len(fold.y_val) > 0 and selection_size > 0:
             return fold
-        X_train, X_val, y_train, y_val = self._split_small_train_val(
-            X_train=fold.X_train,
-            y_train=fold.y_train,
+        source_X = fold.X_train
+        source_y = fold.y_train
+        if len(fold.y_val) > 0:
+            source_X = self._concat_rows(fold.X_train, fold.X_val)
+            source_y = self._concat_rows(fold.y_train, fold.y_val)
+        (
+            X_train,
+            X_val,
+            X_selection_val,
+            y_train,
+            y_val,
+            y_selection_val,
+        ) = self._split_small_train_val(
+            X_train=source_X,
+            y_train=source_y,
             problem_type=dataset.problem_type,
             random_state=self.seed + fold.fold_idx,
         )
@@ -699,6 +854,8 @@ class EnsembleFoldBenchmarkExecutor:
             y_train=y_train,
             y_val=y_val,
             y_test=fold.y_test,
+            X_selection_val=X_selection_val,
+            y_selection_val=y_selection_val,
         )
 
     @staticmethod
@@ -707,11 +864,11 @@ class EnsembleFoldBenchmarkExecutor:
         y_train: Any,
         problem_type: str,
         random_state: int,
-    ) -> tuple[Any, Any, Any, Any]:
+    ) -> tuple[Any, Any, Any, Any, Any, Any]:
         if len(y_train) < 4:
             X_val = X_train.iloc[0:0].copy() if isinstance(X_train, pd.DataFrame) else X_train[:0]
             y_val = y_train.iloc[0:0].copy() if isinstance(y_train, pd.Series) else y_train[:0]
-            return X_train, X_val, y_train, y_val
+            return X_train, X_val, X_val.copy(), y_train, y_val, y_val.copy()
 
         y_array = np.asarray(y_train)
         stratify = None
@@ -720,12 +877,29 @@ class EnsembleFoldBenchmarkExecutor:
             if counts.size > 1 and np.min(counts) >= 2:
                 stratify = y_array
 
-        train_idx, val_idx = train_test_split(
+        train_idx, validation_holdout_idx = train_test_split(
             np.arange(len(y_array)),
             test_size=0.25,
             random_state=random_state,
             stratify=stratify,
         )
+
+        if len(validation_holdout_idx) < 2:
+            pruning_idx = np.asarray(validation_holdout_idx, dtype=int)
+            selection_idx = np.asarray([], dtype=int)
+        else:
+            holdout_y = y_array[validation_holdout_idx]
+            holdout_stratify = None
+            if problem_type == "classification":
+                _, holdout_counts = np.unique(holdout_y, return_counts=True)
+                if holdout_counts.size > 1 and np.min(holdout_counts) >= 2:
+                    holdout_stratify = holdout_y
+            pruning_idx, selection_idx = train_test_split(
+                validation_holdout_idx,
+                test_size=0.5,
+                random_state=random_state + 100003,
+                stratify=holdout_stratify,
+            )
 
         def _take(value: Any, indices: np.ndarray) -> Any:
             if isinstance(value, (pd.DataFrame, pd.Series)):
@@ -734,15 +908,33 @@ class EnsembleFoldBenchmarkExecutor:
 
         return (
             _take(X_train, train_idx),
-            _take(X_train, val_idx),
+            _take(X_train, pruning_idx),
+            _take(X_train, selection_idx),
             _take(y_train, train_idx),
-            _take(y_train, val_idx),
+            _take(y_train, pruning_idx),
+            _take(y_train, selection_idx),
         )
 
-    def _ensure_fold_dataframes(self, dataset: RawDatasetBundle, fold: FoldSplit) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    @staticmethod
+    def _concat_rows(first: Any, second: Any) -> Any:
+        if isinstance(first, pd.DataFrame):
+            return pd.concat([first, second], ignore_index=True)
+        if isinstance(first, pd.Series):
+            return pd.concat([first, second], ignore_index=True)
+        return np.concatenate([np.asarray(first), np.asarray(second)], axis=0)
+
+    def _ensure_fold_dataframes(
+        self,
+        dataset: RawDatasetBundle,
+        fold: FoldSplit,
+    ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        X_selection_val = fold.X_selection_val
+        if X_selection_val is None:
+            X_selection_val = fold.X_train.iloc[0:0]
         return (
             self._ensure_dataframe(fold.X_train, dataset),
             self._ensure_dataframe(fold.X_val, dataset),
+            self._ensure_dataframe(X_selection_val, dataset),
             self._ensure_dataframe(fold.X_test, dataset),
         )
 
@@ -767,6 +959,7 @@ class EnsembleFoldBenchmarkExecutor:
         fold: FoldSplit,
         plan: FoldExecutionPlan,
         X_train_df: pd.DataFrame,
+        X_selection_val_df: pd.DataFrame,
         X_test_df: pd.DataFrame,
         fold_stage: Any,
     ) -> dict[str, Any]:
@@ -789,6 +982,56 @@ class EnsembleFoldBenchmarkExecutor:
             model.fit(X_fit_df, y_fit)
         fit_time = perf_counter() - fit_started
         fold_stage.update(1)
+
+        selection_infer_started = perf_counter()
+        selection_validation_metrics: dict[str, Any] = {}
+        skip_selection_validation = os.getenv(
+            "SAMPLING_ZOO_SKIP_DIRECT_SELECTION_VALIDATION",
+            "",
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        if len(X_selection_val_df) > 0 and not skip_selection_validation:
+            with self.logger.stage(
+                "fold.selection_validation_inference",
+                **event_details,
+                n_selection_val=len(X_selection_val_df),
+            ):
+                selection_predictions, selection_y_proba = (
+                    self._predict_direct_model_batched(
+                        model,
+                        X_selection_val_df,
+                        dataset.problem_type,
+                        classes=(
+                            np.unique(np.asarray(fold.y_train))
+                            if dataset.problem_type == "classification"
+                            else None
+                        ),
+                    )
+                )
+                selection_validation_metrics = calculate_metrics(
+                    y_true=fold.y_selection_val,
+                    y_labels=selection_predictions,
+                    y_proba=(
+                        selection_y_proba
+                        if dataset.problem_type == "classification"
+                        else None
+                    ),
+                    problem_type=dataset.problem_type,
+                    classes=(
+                        np.unique(np.asarray(fold.y_train))
+                        if dataset.problem_type == "classification"
+                        else None
+                    ),
+                )
+        elif skip_selection_validation:
+            self.logger.log_event(
+                "fold.selection_validation_inference",
+                status="skipped",
+                details={
+                    **event_details,
+                    "reason": "direct-only reference does not require configuration selection",
+                },
+            )
+        selection_infer_time = perf_counter() - selection_infer_started
 
         infer_started = perf_counter()
         direct_classes = (
@@ -838,7 +1081,9 @@ class EnsembleFoldBenchmarkExecutor:
                 model_name=model_name,
                 fold=fold,
                 model_metrics=model_metrics,
+                selection_validation_metrics=selection_validation_metrics,
                 fit_time=fit_time,
+                selection_infer_time=selection_infer_time,
                 infer_time=infer_time,
                 sample_stats=sample_stats,
                 model_complexity_diagnostics=model_complexity_diagnostics,
@@ -885,6 +1130,22 @@ class EnsembleFoldBenchmarkExecutor:
         n_samples = len(X_test_df)
         if n_samples == 0:
             return np.asarray([]), None
+
+        configured_batch_size = os.getenv(
+            "SAMPLING_ZOO_DIRECT_INFERENCE_BATCH_SIZE",
+            "",
+        ).strip()
+        if configured_batch_size:
+            try:
+                batch_size = int(configured_batch_size)
+            except ValueError as error:
+                raise ValueError(
+                    "SAMPLING_ZOO_DIRECT_INFERENCE_BATCH_SIZE must be a positive integer"
+                ) from error
+            if batch_size < 1:
+                raise ValueError(
+                    "SAMPLING_ZOO_DIRECT_INFERENCE_BATCH_SIZE must be a positive integer"
+                )
 
         predictions: list[Any] = []
         probabilities: list[Any] = []
@@ -972,6 +1233,7 @@ class EnsembleFoldBenchmarkExecutor:
         plan: FoldExecutionPlan,
         X_train_df: pd.DataFrame,
         X_val_df: pd.DataFrame,
+        X_selection_val_df: pd.DataFrame,
         X_test_df: pd.DataFrame,
         fold_stage: Any,
     ) -> dict[str, Any]:
@@ -989,6 +1251,9 @@ class EnsembleFoldBenchmarkExecutor:
             class_samples = self._class_representatives(X_train_df, fold.y_train, seed=self.seed + fold.fold_idx)
 
         tuned_partitioner_config = self._tune_partitioner_config(partitioner_config, plan)
+        tuned_partitioner_config["_validation_split_policy"] = (
+            "sequential_holdout_v1"
+        )
         structure_cache_key = self._build_sampler_structure_cache_key(
             dataset=dataset,
             fold=fold,
@@ -1010,6 +1275,40 @@ class EnsembleFoldBenchmarkExecutor:
                 model_name=model_name,
             )
         )
+        trained_cache_key = tuned_partitioner_config.get(
+            "_trained_partition_cache_key"
+        )
+        if trained_cache_key is not None:
+            tuned_partitioner_config["_selection_prediction_cache_key"] = (
+                json.dumps(
+                    {
+                        "trained_partitions": trained_cache_key,
+                        "dataset": dataset.name,
+                        "task_id": getattr(dataset, "task_id", None),
+                        "split_label": fold.split_label,
+                        "seed": self.seed,
+                        "n_selection_val": len(fold.y_selection_val),
+                        "scope": "selection_validation",
+                        "model": model_name,
+                    },
+                    sort_keys=True,
+                    default=str,
+                )
+            )
+            tuned_partitioner_config["_inference_prediction_cache_key"] = (
+                json.dumps(
+                    {
+                        "trained_partitions": trained_cache_key,
+                        "dataset": dataset.name,
+                        "task_id": getattr(dataset, "task_id", None),
+                        "split_label": fold.split_label,
+                        "n_test": len(fold.y_test),
+                        "model": model_name,
+                    },
+                    sort_keys=True,
+                    default=str,
+                )
+            )
         ensemble = SamplingEnsemble(
             problem=dataset.problem_type,
             partitioner_config=tuned_partitioner_config,
@@ -1039,16 +1338,70 @@ class EnsembleFoldBenchmarkExecutor:
         fold_stage.update(1)
 
         cache_details = self._cache_usage_details(ensemble)
+        training_cache_details = {
+            name: status
+            for name, status in cache_details.items()
+            if name != "test_predictions"
+        }
         print(
             "[cache] "
-            + " ".join(f"{name}={status}" for name, status in cache_details.items()),
+            + " ".join(
+                f"{name}={status}"
+                for name, status in training_cache_details.items()
+            ),
             flush=True,
         )
         self.logger.log_event(
             "fold.cache_usage",
             status="observed",
-            details={**event_details, **cache_details},
+            details={**event_details, **training_cache_details},
         )
+
+        selection_infer_started = perf_counter()
+        selection_validation_metrics: dict[str, Any] = {}
+        if len(X_selection_val_df) > 0:
+            with self.logger.stage(
+                "fold.selection_validation_inference",
+                **event_details,
+                n_selection_val=len(X_selection_val_df),
+            ):
+                selection_y_proba = (
+                    ensemble.ensemble_predict_proba_batch(
+                        X_selection_val_df,
+                        stage="selection_validation",
+                        batch_size=10000,
+                    )
+                    if dataset.problem_type == "classification"
+                    else None
+                )
+                selection_predictions = (
+                    ensemble._labels_from_proba(selection_y_proba)
+                    if selection_y_proba is not None
+                    else ensemble.ensemble_predict_batch(
+                        X_selection_val_df,
+                        stage="selection_validation",
+                        batch_size=10000,
+                    )
+                )
+                selection_validation_metrics = calculate_metrics(
+                    y_true=fold.y_selection_val,
+                    y_labels=selection_predictions,
+                    y_proba=selection_y_proba,
+                    problem_type=dataset.problem_type,
+                    classes=(
+                        ensemble._classification_classes()
+                        if dataset.problem_type == "classification"
+                        else None
+                    ),
+                )
+        selection_infer_time = perf_counter() - selection_infer_started
+        if len(X_selection_val_df) > 0:
+            print(
+                "[cache] "
+                "selection_predictions="
+                f"{getattr(ensemble, 'selection_prediction_cache_status_', 'disabled')} ",
+                flush=True,
+            )
 
         infer_started = perf_counter()
         with self.logger.stage("fold.ensemble_inference", **event_details, n_test=len(X_test_df)):
@@ -1066,6 +1419,33 @@ class EnsembleFoldBenchmarkExecutor:
                 else ensemble.ensemble_predict_batch(X_test_df, batch_size=10000)
             )
         infer_time = perf_counter() - infer_started
+        inference_cache_details = self._ensemble_compute_cost_diagnostics(
+            ensemble,
+            n_test=len(X_test_df),
+        )
+        print(
+            "[cache] "
+            f"test_predictions={getattr(ensemble, 'inference_prediction_cache_status_', 'disabled')} "
+            f"model_predict_calls={inference_cache_details['test_model_predict_calls']}/"
+            f"{inference_cache_details['test_model_predict_calls_without_cache']} "
+            f"avoided={inference_cache_details['test_model_predict_calls_avoided_by_cache']}",
+            flush=True,
+        )
+        self.logger.log_event(
+            "fold.inference_cache_usage",
+            status="observed",
+            details={
+                **event_details,
+                "test_predictions": str(
+                    getattr(
+                        ensemble,
+                        "inference_prediction_cache_status_",
+                        "disabled",
+                    )
+                ),
+                **inference_cache_details,
+            },
+        )
         fold_stage.update(1)
 
         with self.logger.stage("fold.metrics_and_artifacts", **event_details):
@@ -1099,7 +1479,9 @@ class EnsembleFoldBenchmarkExecutor:
                 plan=plan,
                 ensemble=ensemble,
                 model_metrics=model_metrics,
+                selection_validation_metrics=selection_validation_metrics,
                 fit_time=fit_time,
+                selection_infer_time=selection_infer_time,
                 infer_time=infer_time,
                 sample_stats=sample_stats,
                 chunk_sizes=chunk_sizes,
@@ -1125,13 +1507,20 @@ class EnsembleFoldBenchmarkExecutor:
             "disabled"
             if not structure_configured
             else "not_checked_base_partitions_hit"
-            if base_partition_status == "hit"
+            if base_partition_status in {"hit", "disk_hit"}
             else "hit" if bool(structure_hit) else "miss"
         )
         return {
             "structure": structure_status,
             "base_partitions": base_partition_status,
             "trained_models": str(getattr(ensemble, "trained_partition_cache_status_", "unknown")),
+            "test_predictions": str(
+                getattr(
+                    ensemble,
+                    "inference_prediction_cache_status_",
+                    "unknown",
+                )
+            ),
         }
 
     @staticmethod
@@ -1139,6 +1528,7 @@ class EnsembleFoldBenchmarkExecutor:
         ensemble: SamplingEnsemble,
         *,
         n_test: int,
+        n_selection_val: int = 0,
         inference_batch_size: int = 10000,
     ) -> dict[str, Any]:
         cache_hit = getattr(ensemble, "trained_partition_cache_status_", None) == "hit"
@@ -1153,12 +1543,52 @@ class EnsembleFoldBenchmarkExecutor:
         )
         active_models = int(len(ensemble.models))
         inference_batches = int(np.ceil(n_test / inference_batch_size)) if n_test else 0
+        configured_predict_calls = active_models * inference_batches
+        prediction_cache_status = str(
+            getattr(
+                ensemble,
+                "inference_prediction_cache_status_",
+                "disabled",
+            )
+        )
+        actual_predict_calls = (
+            configured_predict_calls
+            if prediction_cache_status == "disabled"
+            else int(getattr(ensemble, "test_model_predict_calls_", 0))
+        )
+        avoided_predict_calls = int(
+            getattr(
+                ensemble,
+                "test_model_predict_calls_avoided_",
+                0,
+            )
+        )
         return {
             "chunk_model_fit_calls": 0 if cache_hit else training_partitions,
             "chunk_model_fit_calls_avoided_by_cache": training_partitions if cache_hit else 0,
             "active_model_count": active_models,
-            "test_model_predict_calls": active_models * inference_batches,
+            "test_model_predict_calls": actual_predict_calls,
+            "test_model_predict_calls_without_cache": configured_predict_calls,
+            "test_model_predict_calls_avoided_by_cache": avoided_predict_calls,
             "test_rows_scored_total": active_models * int(n_test),
+                "selection_validation_model_predict_calls": (
+                int(
+                    getattr(
+                        ensemble,
+                        "selection_model_predict_calls_",
+                        active_models
+                        * int(np.ceil(n_selection_val / inference_batch_size))
+                        if n_selection_val
+                        else 0,
+                    )
+                )
+            ),
+            "selection_validation_model_predict_calls_avoided_by_cache": int(
+                getattr(ensemble, "selection_model_predict_calls_avoided_", 0)
+            ),
+            "selection_validation_rows_scored_total": (
+                active_models * int(n_selection_val)
+            ),
             "routing_batch_calls": inference_batches if ensemble.ensemble_method == "routed_weighted" else 0,
             "inference_batch_size": inference_batch_size,
         }
@@ -1202,6 +1632,7 @@ class EnsembleFoldBenchmarkExecutor:
                 "em_refit_router",
                 "em_keep_best",
                 "validation_pruning",
+                "_validation_split_policy",
                 "_partition_cache_key",
             }
         }
@@ -1273,6 +1704,7 @@ class EnsembleFoldBenchmarkExecutor:
                 "em_refit_router",
                 "em_keep_best",
                 "validation_pruning",
+                "_validation_split_policy",
                 "_partition_cache_key",
                 "_trained_partition_cache_key",
                 "structure_cache_key",
@@ -1329,6 +1761,7 @@ class EnsembleFoldBenchmarkExecutor:
                 "validation_pruning",
                 "_partition_cache_key",
                 "_trained_partition_cache_key",
+                "structure_cache_key",
             }
         }
         return json.dumps(
@@ -1459,7 +1892,9 @@ class EnsembleFoldBenchmarkExecutor:
         model_name: str,
         fold: FoldSplit,
         model_metrics: Mapping[str, Any],
+        selection_validation_metrics: Mapping[str, Any],
         fit_time: float,
+        selection_infer_time: float,
         infer_time: float,
         sample_stats: Mapping[str, Any],
         model_complexity_diagnostics: Mapping[str, Any],
@@ -1476,7 +1911,12 @@ class EnsembleFoldBenchmarkExecutor:
                 "chunking_skipped": True,
             },
             model_metrics=dict(model_metrics),
-            timings={"fit": fit_time, "sample": 0.0, "inference": infer_time},
+            timings={
+                "fit": fit_time,
+                "sample": 0.0,
+                "selection_validation_inference": selection_infer_time,
+                "inference": infer_time,
+            },
             sample_stats=dict(sample_stats),
             extra={
                 **self._base_fold_extra(
@@ -1490,7 +1930,12 @@ class EnsembleFoldBenchmarkExecutor:
                     dataset=dataset,
                     fold=fold,
                     model_metrics=model_metrics,
-                    timings={"fit": fit_time, "sample": 0.0, "inference": infer_time},
+                    timings={
+                        "fit": fit_time,
+                        "sample": 0.0,
+                        "selection_validation_inference": selection_infer_time,
+                        "inference": infer_time,
+                    },
                     sample_stats=sample_stats,
                 ),
                 "effective_partitions": 1,
@@ -1498,14 +1943,27 @@ class EnsembleFoldBenchmarkExecutor:
                 "n_chunks": 1,
                 "chunk_sizes": [int(len(fold.y_train))],
                 "partition_metrics": [],
+                "selection_validation_metrics": dict(
+                    selection_validation_metrics
+                ),
                 "chunking_skipped": True,
                 "chunking_skip_reason": "train_size_below_20000",
                 "model_complexity_diagnostics": dict(
                     model_complexity_diagnostics
                 ),
+                "resource_diagnostics": self._resource_diagnostics(),
                 "compute_cost_diagnostics": {
                     "model_fit_calls": 1,
                     "model_fit_rows_total": int(sample_stats.get("sample_size", len(fold.y_train))),
+                    "selection_validation_model_predict_calls": int(
+                        np.ceil(
+                            (0 if fold.y_selection_val is None else len(fold.y_selection_val))
+                            / 1000
+                        )
+                    ),
+                    "selection_validation_rows_scored_total": int(
+                        0 if fold.y_selection_val is None else len(fold.y_selection_val)
+                    ),
                     "test_model_predict_calls": int(np.ceil(len(fold.y_test) / 1000)),
                     "test_rows_scored_total": int(len(fold.y_test)),
                     "inference_batch_size": 1000,
@@ -1523,7 +1981,9 @@ class EnsembleFoldBenchmarkExecutor:
         plan: FoldExecutionPlan,
         ensemble: SamplingEnsemble,
         model_metrics: Mapping[str, Any],
+        selection_validation_metrics: Mapping[str, Any],
         fit_time: float,
+        selection_infer_time: float,
         infer_time: float,
         sample_stats: Mapping[str, Any],
         chunk_sizes: Sequence[int],
@@ -1541,7 +2001,12 @@ class EnsembleFoldBenchmarkExecutor:
                 "split_label": fold.split_label,
             },
             model_metrics=dict(model_metrics),
-            timings={"fit": fit_time, "sample": 0.0, "inference": infer_time},
+            timings={
+                "fit": fit_time,
+                "sample": 0.0,
+                "selection_validation_inference": selection_infer_time,
+                "inference": infer_time,
+            },
             sample_stats=dict(sample_stats),
             extra={
                 **self._base_fold_extra(
@@ -1555,7 +2020,12 @@ class EnsembleFoldBenchmarkExecutor:
                     dataset=dataset,
                     fold=fold,
                     model_metrics=model_metrics,
-                    timings={"fit": fit_time, "sample": 0.0, "inference": infer_time},
+                    timings={
+                        "fit": fit_time,
+                        "sample": 0.0,
+                        "selection_validation_inference": selection_infer_time,
+                        "inference": infer_time,
+                    },
                     sample_stats=sample_stats,
                 ),
                 "effective_partitions": plan.effective_partitions,
@@ -1563,6 +2033,9 @@ class EnsembleFoldBenchmarkExecutor:
                 "n_chunks": len(ensemble.models),
                 "chunk_sizes": list(chunk_sizes),
                 "partition_metrics": ensemble.partition_metrics,
+                "selection_validation_metrics": dict(
+                    selection_validation_metrics
+                ),
                 "partition_diagnostics": getattr(ensemble, "partition_diagnostics_", {}),
                 "validation_diagnostics": getattr(ensemble, "validation_diagnostics_", {}),
                 "test_routing_diagnostics": dict(test_routing_diagnostics),
@@ -1582,10 +2055,16 @@ class EnsembleFoldBenchmarkExecutor:
                 "compute_cost_diagnostics": self._ensemble_compute_cost_diagnostics(
                     ensemble,
                     n_test=len(fold.y_test),
+                    n_selection_val=(
+                        0
+                        if fold.y_selection_val is None
+                        else len(fold.y_selection_val)
+                    ),
                 ),
                 "model_complexity_diagnostics": dict(
                     model_complexity_diagnostics
                 ),
+                "resource_diagnostics": self._resource_diagnostics(),
                 "runtime_contract": (
                     ensemble.runtime_contract_.to_dict()
                     if getattr(ensemble, "runtime_contract_", None) is not None
@@ -1663,6 +2142,7 @@ class EnsembleFoldBenchmarkExecutor:
                     if hasattr(error, "to_dict")
                     else {}
                 ),
+                "resource_diagnostics": self._resource_diagnostics(),
             },
         )
 
@@ -1679,6 +2159,16 @@ class EnsembleFoldBenchmarkExecutor:
             np.unique(np.asarray(fold.y_train))
             if dataset.problem_type == "classification"
             else np.asarray([])
+        )
+        selection_validation_size = (
+            0
+            if fold.y_selection_val is None
+            else len(fold.y_selection_val)
+        )
+        split_source_size = (
+            len(fold.X_train)
+            + len(fold.X_val)
+            + selection_validation_size
         )
         leaf_run = self._leaf_run_key(
             dataset=dataset,
@@ -1706,10 +2196,21 @@ class EnsembleFoldBenchmarkExecutor:
             "source_path": dataset.source_path,
             "n_train": int(len(fold.X_train)),
             "n_val": int(len(fold.X_val)),
+            "n_pruning_val": int(len(fold.X_val)),
+            "n_selection_val": int(selection_validation_size),
             "n_test": int(len(fold.X_test)),
             "validation_fraction": float(
-                len(fold.X_val) / max(len(fold.X_train) + len(fold.X_val), 1)
+                len(fold.X_val) / max(split_source_size, 1)
             ),
+            "selection_validation_fraction": float(
+                selection_validation_size / max(split_source_size, 1)
+            ),
+            "validation_roles": {
+                "pruning": "expert pruning, weighting, and routing calibration",
+                "selection": "configuration selection only",
+                "test": "final evaluation only",
+                "disjoint": True,
+            },
             "task_id": task_id,
             "task_name": getattr(dataset, "task_name", None),
             "suite_id": getattr(dataset, "suite_id", None),

@@ -134,6 +134,15 @@ class DifficultyBasedSampler(BaseSampler, ModelBasedSampler, HierarchicalStratif
 
             self.n_partitions = chunks_to_keep
 
+        if problem == 'regression':
+            split = np.array_split(sorted_idx, self.n_partitions)
+            self.partitions = {
+                f'chunk_{index}': indices
+                for index, indices in enumerate(split)
+                if len(indices) > 0
+            }
+            return self
+
         rows_per_chunk = len(sorted_idx) // self.n_partitions
 
         classes = np.unique(target)

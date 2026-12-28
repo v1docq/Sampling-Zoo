@@ -21,6 +21,14 @@ from sampling_zoo.core.sampling_strategies.spectral.rmt_contraction_sampler impo
 from sampling_zoo.core.sampling_strategies.delaunay_sempler import DelaunaySampler
 from sampling_zoo.core.sampling_strategies.hdbscan_sampler import HDBScanSampler
 from sampling_zoo.core.sampling_strategies.voronoi_sampler import VoronoiSampler
+from sampling_zoo.core.sampling_strategies.pool_samplers import (
+    ClusterStratifiedSampler,
+    DifficultySubsetSampler,
+    LeverageSubsetSampler,
+    LocalExpertSampler,
+    StratifiedSubsetSampler,
+)
+from sampling_zoo.core.sampling_strategies.scored_chunks import ScoredChunkSampler
 try:
     from sampling_zoo.core.sampling_strategies.kernel_sampler import KernelSampler
 except Exception:  # pragma: no cover - optional torch-backed sampler
@@ -59,17 +67,32 @@ class SamplingStrategyFactory:
             'voronoi': VoronoiSampler,
             'rmt_contraction': RMTContractionTensorSampler,
             'raw_feature_clustering': RawFeatureClusterSampler,
+            'cluster_stratified': ClusterStratifiedSampler,
+            'local_experts': LocalExpertSampler,
+            'scored_chunks': ScoredChunkSampler,
         }
 
         # SUBSET SAMPLERS
         self.subset_strategies = {
             'spectral_leverage': SpectralLeverageSampler,
             'tensor_energy': TensorEnergySampler,
+            'stratified_subset': StratifiedSubsetSampler,
+            'difficulty_subset': DifficultySubsetSampler,
+            'leverage_subset': LeverageSubsetSampler,
         }
         if KernelSampler is not None:
             self.subset_strategies['kernel'] = KernelSampler
 
         self.strategy_map = {**self.chunking_strategies, **self.subset_strategies}
+
+    @staticmethod
+    def _fit_accepts_target(strategy: BaseSampler) -> bool:
+        import inspect
+
+        try:
+            return "target" in inspect.signature(strategy.fit).parameters
+        except (TypeError, ValueError):
+            return False
 
     @staticmethod
     def _partition_budget_keys() -> set:
@@ -108,7 +131,10 @@ class SamplingStrategyFactory:
 
         strategy = self.create_strategy(strategy_type, **strategy_kwargs)
         if self.is_subset_strategy(strategy_type):
-            strategy.fit(data, **fit_kwargs)
+            if target is not None and "target" not in fit_kwargs and self._fit_accepts_target(strategy):
+                strategy.fit(data, target=target, **fit_kwargs)
+            else:
+                strategy.fit(data, **fit_kwargs)
             return strategy
         elif self.is_chunking_strategy(strategy_type):
             if target is None or "target" in fit_kwargs:

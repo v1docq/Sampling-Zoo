@@ -293,6 +293,7 @@ def make_chunking_strategy_configs(
                 "subspace_max_normalized_projection_distance": 0.25,
                 "subspace_max_rank": 64,
                 "selection_method": "hybrid",
+                "maxvol_solver": "pivoted_qr",
                 "leverage_cap_quantile": 0.95,
                 "routing_representation": "source_centroid",
                 "routing_metric": "squared_euclidean",

@@ -110,8 +110,10 @@ class RMTRegressionExperimentConfig:
     seed: int = 42
     show_progress: bool = True
     synthetic_smoke: bool = False
+    output_dir: str | Path | None = None
     resume_from: str | Path | None = None
     resume_policy: str = ResumePolicy.RETRY_FAILED.value
+    include_full_dataset: bool = True
     tabpfn_finetune_config: TabPFNFinetuneConfig | Mapping[str, Any] = field(
         default_factory=TabPFNFinetuneConfig
     )
@@ -292,6 +294,21 @@ class RMTRegressionExperimentOrchestrator:
                 run_id=self.run_identity.run_id,
                 artifacts_root=self.resume_session.run_dir.parent,
             )
+        if self.config.output_dir is not None:
+            output_dir = Path(self.config.output_dir).expanduser()
+            if not output_dir.is_absolute():
+                output_dir = (ROOT_DIR / output_dir).resolve()
+            if output_dir.exists() and (
+                not output_dir.is_dir() or any(output_dir.iterdir())
+            ):
+                raise FileExistsError(
+                    f"Output directory is not empty: {output_dir}. Use a new "
+                    "output directory or resume the existing run."
+                )
+            return BenchmarkLogger(
+                run_id=output_dir.name,
+                artifacts_root=output_dir.parent,
+            )
         run_id = f"{self._run_id_prefix()}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         return BenchmarkLogger(run_id=run_id, artifacts_root=base_dir / "results")
 
@@ -381,6 +398,13 @@ class RMTRegressionExperimentOrchestrator:
 
     def _create_incremental_saver(self, logger: BenchmarkLogger) -> IncrementalExperimentSaver:
         reference_metrics = load_reference_metrics()
+        try:
+            report_rebuild_every = max(
+                1,
+                int(os.getenv("SAMPLING_ZOO_REPORT_REBUILD_EVERY", "1")),
+            )
+        except ValueError:
+            report_rebuild_every = 1
 
         def _build_ensemble_tables(records: Sequence[Mapping[str, Any]]) -> None:
             self.report_builder.build_tables(records, logger.paths.metrics)
@@ -401,6 +425,7 @@ class RMTRegressionExperimentOrchestrator:
             ),
             metadata_builder=lambda records, status: self._build_run_meta(logger, records, status),
             json_ready=json_ready,
+            rebuild_every=report_rebuild_every,
         )
 
     def _create_runner(self, logger: BenchmarkLogger) -> EnsembleChunkBenchmarkRunner:
@@ -480,6 +505,12 @@ class RMTRegressionExperimentOrchestrator:
             show_progress=self.config.show_progress,
             router_modes=self.config.router_modes,
         )
+        if not self.config.include_full_dataset:
+            configs = {
+                name: value
+                for name, value in configs.items()
+                if not name.startswith("full_dataset")
+            }
         return normalize_strategy_grid(configs)
 
     def _make_model_pool(self) -> dict[str, Any]:

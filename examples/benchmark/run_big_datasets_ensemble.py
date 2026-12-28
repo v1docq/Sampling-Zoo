@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from dataclasses import dataclass
 from datetime import datetime
@@ -66,10 +67,15 @@ class EnsembleReportBuilder:
         df["cv_fold"] = pd.to_numeric(df.get("extra.cv_fold"), errors="coerce")
 
         df.to_csv(output_dir / "ensemble_runs.csv", index=False)
-        (output_dir / "ensemble_runs.json").write_text(
-            df.to_json(orient="records", force_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        write_legacy_json = os.getenv(
+            "SAMPLING_ZOO_WRITE_LEGACY_ENSEMBLE_JSON",
+            "1",
+        ).strip().lower() not in {"0", "false", "no", "off"}
+        if write_legacy_json:
+            (output_dir / "ensemble_runs.json").write_text(
+                df.to_json(orient="records", force_ascii=False),
+                encoding="utf-8",
+            )
 
         metric_columns = [col for col in df.columns if col.startswith("model_metrics.")]
         agg_candidates: dict[str, str] = {

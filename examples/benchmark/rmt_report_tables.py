@@ -356,9 +356,35 @@ class RMTReportTableBuilder:
                     "sample_stats.active_model_count",
                 ),
                 "n_test": self._numeric_series(df, "extra.n_test"),
+                "n_pruning_val": self._numeric_series(
+                    df, "extra.n_pruning_val"
+                ),
+                "n_selection_val": self._numeric_series(
+                    df, "extra.n_selection_val"
+                ),
                 "rmse": self._numeric_series(df, "model_metrics.rmse"),
+                "selection_validation_rmse": self._numeric_series(
+                    df,
+                    "extra.selection_validation_metrics.rmse",
+                ),
                 "fit_time": self._numeric_series(df, "timings_sec.fit"),
+                "selection_validation_inference_time": self._numeric_series(
+                    df,
+                    "timings_sec.selection_validation_inference",
+                ),
                 "inference_time": self._numeric_series(df, "timings_sec.inference"),
+                "process_max_rss_bytes": self._numeric_series(
+                    df,
+                    "extra.resource_diagnostics.process_max_rss_bytes",
+                ),
+                "cuda_peak_allocated_bytes": self._numeric_series(
+                    df,
+                    "extra.resource_diagnostics.cuda_peak_allocated_bytes",
+                ),
+                "cuda_peak_reserved_bytes": self._numeric_series(
+                    df,
+                    "extra.resource_diagnostics.cuda_peak_reserved_bytes",
+                ),
                 "complexity_status": value_series(
                     df,
                     "extra.model_complexity_diagnostics.status",
@@ -715,13 +741,20 @@ class RMTReportTableBuilder:
                     "total_train_rows": "mean",
                     "model_fit_rows_total": "mean",
                     "active_model_count": "mean",
+                    "n_pruning_val": "mean",
+                    "n_selection_val": "mean",
                     "rmse": "mean",
+                    "selection_validation_rmse": "mean",
                     "rmse_ref": "mean",
                     "rmse_ref_source": "first",
                     "foundational_rmse_ref": "mean",
                     "rmse_drop": "mean",
                     "fit_time": "mean",
+                    "selection_validation_inference_time": "mean",
                     "inference_time": "mean",
+                    "process_max_rss_bytes": "max",
+                    "cuda_peak_allocated_bytes": "max",
+                    "cuda_peak_reserved_bytes": "max",
                     "fit_rows_per_second": "mean",
                     "inference_rows_per_second": "mean",
                     "complexity_status": "first",

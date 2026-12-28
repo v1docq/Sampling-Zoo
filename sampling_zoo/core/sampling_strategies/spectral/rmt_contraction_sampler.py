@@ -11,6 +11,8 @@ import numpy as np
 import pandas as pd
 from sklearn.cluster import KMeans
 
+from sampling_zoo.core.utils.versioned_disk_cache import configured_disk_cache
+
 from .backend.matrix_backend import MatrixRMTBackend
 from .backend.tensor_backend import TensorRMTBackend
 from .base_sampler import SpectralSamplerBase
@@ -95,6 +97,7 @@ class RMTContractionConfig:
     partition_selection_sample_size: int = 5000
     max_cluster_imbalance_ratio: float = 5.0
     min_cluster_fraction: float = 0.05
+    min_fixed_cluster_size: int = 20
     imbalance_penalty_weight: float = 0.15
     tiny_cluster_penalty_weight: float = 0.30
     target_contrast_weight: float = 0.0
@@ -168,6 +171,7 @@ class RMTContractionConfig:
     min_chunk_size: int = 1
     max_chunk_size: Optional[int] = None
     selection_method: str = "hybrid"
+    maxvol_solver: str = "pivoted_qr"
     leverage_cap_quantile: float = 0.95
     leverage_mixture_alpha: float = 0.25
     leverage_uniform_floor: float = 1e-12
@@ -261,6 +265,33 @@ class PartitionSelectionInfo:
     selection_sample_size: int
 
 
+def _merge_tiny_clusters(
+    embedding: np.ndarray,
+    labels: np.ndarray,
+    centers: np.ndarray,
+    min_size: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Reassign members of clusters smaller than ``min_size`` to the nearest kept centroid and
+    relabel clusters consecutively (fixed-k clustering can leave near-empty outlier clusters,
+    which become degenerate experts)."""
+
+    labels = np.asarray(labels)
+    ids, counts = np.unique(labels, return_counts=True)
+    kept = ids[counts >= max(1, int(min_size))]
+    if kept.size == 0 or kept.size == ids.size:
+        return labels, np.asarray(centers)
+    small = ~np.isin(labels, kept)
+    kept_centers = np.asarray(centers)[kept]
+    dist = ((embedding[small, None, :] - kept_centers[None, :, :]) ** 2).sum(axis=-1)
+    labels = labels.copy()
+    labels[small] = kept[np.argmin(dist, axis=1)]
+    lookup = np.full(int(ids.max()) + 1, -1, dtype=int)
+    lookup[kept] = np.arange(kept.size)
+    labels = lookup[labels]
+    new_centers = np.vstack([embedding[labels == j].mean(axis=0) for j in range(kept.size)])
+    return labels, new_centers
+
+
 class RMTContractionTensorSampler(SpectralSamplerBase):
     """
     Chunking sampler based on random feature contractions and sample-mode spectra.
@@ -301,6 +332,7 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
             min_chunk_size=cfg.min_chunk_size,
             max_chunk_size=cfg.max_chunk_size,
             selection_method=cfg.selection_method,
+            maxvol_solver=cfg.maxvol_solver,
             leverage_cap_quantile=cfg.leverage_cap_quantile,
             leverage_mixture_alpha=cfg.leverage_mixture_alpha,
             leverage_uniform_floor=cfg.leverage_uniform_floor,
@@ -364,6 +396,7 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
             "min_cluster_fraction",
             cfg.min_cluster_fraction,
         )
+        self.min_fixed_cluster_size = max(0, int(cfg.min_fixed_cluster_size))
         self.imbalance_penalty_weight = float(cfg.imbalance_penalty_weight)
         self.tiny_cluster_penalty_weight = float(cfg.tiny_cluster_penalty_weight)
         self.target_contrast_weight = float(cfg.target_contrast_weight)
@@ -913,6 +946,7 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
             "total_seconds": float(perf_counter() - fit_started),
             "cold_start": not structure_cache_hit,
             "structure_cache_hit": bool(structure_cache_hit),
+            "structure_cache_source": str(self.structure_cache_source_),
         }
         self.diagnostics_["runtime"] = dict(self.runtime_diagnostics_)
         progress_write(
@@ -923,6 +957,7 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
         return self
 
     def _start_fit(self) -> np.random.Generator:
+        self.structure_cache_source_ = "miss"
         self.backend_ = self._resolve_backend()
         self._rmt_backend = self._make_rmt_backend()
         self.view_specs_ = []
@@ -1026,10 +1061,23 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
     ) -> Optional[Dict[str, Any]]:
         if not self._can_use_structure_cache(target):
             return None
-        cached = self._STRUCTURE_CACHE.get(str(self.structure_cache_key))
+        key = str(self.structure_cache_key)
+        cached = self._STRUCTURE_CACHE.get(key)
         if cached is None:
-            return None
-        self._touch_structure_cache_key(str(self.structure_cache_key))
+            disk_cache = configured_disk_cache(
+                "sampler_structure",
+                schema_version="rmt-structure-v1-20260916",
+            )
+            cached = None if disk_cache is None else disk_cache.load(key)
+            if not isinstance(cached, dict):
+                return None
+            self._STRUCTURE_CACHE[key] = cached
+            self._touch_structure_cache_key(key)
+            self._evict_structure_cache_if_needed()
+            self.structure_cache_source_ = "disk"
+        else:
+            self.structure_cache_source_ = "memory"
+        self._touch_structure_cache_key(key)
         return copy.deepcopy(cached)
 
     def _store_cached_structure(
@@ -1041,12 +1089,35 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
         if self._structure_cache_limit() <= 0:
             return
         key = str(self.structure_cache_key)
-        self._STRUCTURE_CACHE[key] = {
+        cached = {
             name: copy.deepcopy(getattr(self, name, None))
             for name in self._structure_cache_attribute_names()
         }
+        self._STRUCTURE_CACHE[key] = cached
         self._touch_structure_cache_key(key)
         self._evict_structure_cache_if_needed()
+        disk_cache = configured_disk_cache(
+            "sampler_structure",
+            schema_version="rmt-structure-v1-20260916",
+        )
+        if (
+            disk_cache is not None
+            and self._estimated_cache_bytes(cached) <= disk_cache.max_entry_bytes
+        ):
+            disk_cache.store(key, cached)
+
+    @classmethod
+    def _estimated_cache_bytes(cls, value: Any) -> int:
+        if isinstance(value, np.ndarray):
+            return int(value.nbytes)
+        if isinstance(value, (pd.DataFrame, pd.Series)):
+            usage = value.memory_usage(index=True, deep=True)
+            return int(usage.sum() if hasattr(usage, "sum") else usage)
+        if isinstance(value, dict):
+            return sum(cls._estimated_cache_bytes(item) for item in value.values())
+        if isinstance(value, (list, tuple, set)):
+            return sum(cls._estimated_cache_bytes(item) for item in value)
+        return 0
 
     def _restore_cached_structure(self, cached: Dict[str, Any]) -> None:
         for name in self._structure_cache_attribute_names():
@@ -1572,7 +1643,13 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
         n_clusters = min(requested_clusters, embedding.shape[0])
         self.clusterer_ = self._make_kmeans(n_clusters=n_clusters)
         labels = self.clusterer_.fit_predict(embedding)
-        self.cluster_centers_ = self.clusterer_.cluster_centers_
+        labels, self.cluster_centers_ = _merge_tiny_clusters(
+            embedding,
+            labels,
+            self.clusterer_.cluster_centers_,
+            self.min_fixed_cluster_size,
+        )
+        n_clusters = int(self.cluster_centers_.shape[0])
         self.partition_selection_info_ = PartitionSelectionInfo(
             requested_n_partitions=int(self.n_partitions),
             selected_n_partitions=int(n_clusters),
@@ -2198,6 +2275,21 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
                 self.budget_min_partition_fraction if hard_budget else 0.0
             ),
         )
+        if (
+            hard_budget
+            and not self.partition_budget_plan_.feasible
+            and self.budget_feasibility_mode != "hard"
+        ):
+            # Constraints came only from class coverage (e.g. a fixed-k clustering with
+            # tiny clusters): relax to a soft budget instead of failing.
+            self.partition_budget_plan_ = build_partition_budget_plan(
+                capacities,
+                total_rows=int(labels.size),
+                budget_ratio=self.sampling_budget_ratio,
+                min_rows_per_partition=1,
+                max_imbalance_ratio=None,
+                min_partition_fraction=0.0,
+            )
         if hard_budget and not self.partition_budget_plan_.feasible:
             raise ValueError(
                 "Selected partition candidate is infeasible for the sampling budget: "
@@ -2216,7 +2308,17 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
         row_selection_rng = np.random.default_rng(self.random_state)
         for cluster_id, cluster_idx in cluster_indices.items():
             name = f"chunk_{cluster_id}"
-            if self.resolved_class_coverage_policy_ == "preserve_local_classes":
+            # A single-class cluster trivially preserves its local classes: use the
+            # class-agnostic sketch instead of failing the exact-coverage check.
+            single_class_cluster = (
+                target_values is not None
+                and np.unique(target_values[cluster_idx]).size < 2
+            )
+            selected = None
+            if (
+                self.resolved_class_coverage_policy_ == "preserve_local_classes"
+                and not single_class_cluster
+            ):
                 if target_values is None:
                     raise ValueError(
                         "class-aware row selection requires a classification target"
@@ -2229,19 +2331,21 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
                     random_state=row_selection_rng,
                 )
                 self.class_coverage_selection_plans_[name] = coverage_plan
-                if not coverage_plan.feasible:
+                if coverage_plan.feasible:
+                    selected = coverage_plan.selected_indices
+                    if coverage_plan.combined_sketch_plan is None:
+                        raise RuntimeError("Class-aware selection did not build a sketch plan")
+                    self._record_partition_sketch(
+                        name,
+                        coverage_plan.combined_sketch_plan,
+                    )
+                elif self.budget_feasibility_mode == "hard":
                     raise ValueError(
                         "Classification partition is infeasible for exact-budget "
                         f"class coverage ({name}): {coverage_plan.to_dict()}"
                     )
-                selected = coverage_plan.selected_indices
-                if coverage_plan.combined_sketch_plan is None:
-                    raise RuntimeError("Class-aware selection did not build a sketch plan")
-                self._record_partition_sketch(
-                    name,
-                    coverage_plan.combined_sketch_plan,
-                )
-            else:
+                # otherwise: fall back to the class-agnostic sketch below
+            if selected is None:
                 sketch_plan = self._build_sketch_from_cluster(
                     cluster_idx,
                     scores,
@@ -2380,6 +2484,7 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
             ridge_scores=ridge_scores,
             ridge_lambda=ridge_lambda,
             training_reweighting=self.training_reweighting,
+            maxvol_solver=self.maxvol_solver,
         )
 
     def _record_partition_sketch(
@@ -2443,6 +2548,7 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
             ridge_scores=ridge_scores,
             ridge_lambda=ridge_lambda,
             training_reweighting=self.training_reweighting,
+            maxvol_solver=self.maxvol_solver,
         )
 
     def _project_new_unfolding(self, M_new: np.ndarray) -> np.ndarray:
@@ -2566,6 +2672,7 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
             "leverage_entropy": entropy,
             "effective_sample_count": eff_n,
             "row_selection_method": self.selection_method,
+            "maxvol_solver": self.maxvol_solver,
             "leverage_cap_quantile": float(self.leverage_cap_quantile),
             "leverage_mixture_alpha": float(self.leverage_mixture_alpha),
             "leverage_uniform_floor": float(self.leverage_uniform_floor),
@@ -2808,6 +2915,9 @@ class RawFeatureClusterSampler(RMTContractionTensorSampler):
         self.diagnostics_["fit_runtime_seconds"] = self.fit_runtime_seconds_
         self.diagnostics_["fit_stage_seconds"] = dict(stage_seconds)
         self.diagnostics_["structure_cache_hit"] = bool(structure_cache_hit)
+        self.diagnostics_["structure_cache_source"] = str(
+            self.structure_cache_source_
+        )
         progress_write(
             f"[raw-feature completed] duration={self.fit_runtime_seconds_:.3f}s "
             f"structure_cache={'hit' if structure_cache_hit else 'miss'}",

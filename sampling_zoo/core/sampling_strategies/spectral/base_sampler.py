@@ -24,6 +24,7 @@ class SpectralSamplerBase(BaseSampler):
         min_chunk_size: int = 1,
         max_chunk_size: Optional[int] = None,
         selection_method: str = "all",
+        maxvol_solver: str = "pivoted_qr",
         leverage_cap_quantile: float = 0.95,
         leverage_mixture_alpha: float = 0.25,
         leverage_uniform_floor: float = 1e-12,
@@ -70,6 +71,11 @@ class SpectralSamplerBase(BaseSampler):
                 "maxvol",
                 "hybrid",
             ),
+        )
+        self.maxvol_solver = self._validate_choice(
+            "maxvol_solver",
+            maxvol_solver,
+            ("pivoted_qr", "legacy_recompute"),
         )
         self.leverage_cap_quantile = self._validate_fraction(
             "leverage_cap_quantile",
