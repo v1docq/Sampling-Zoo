@@ -293,6 +293,9 @@ class SamplingEnsemble:
             'em_refit_router',
             'em_keep_best',
             'downstream_proxy_n_estimators',
+            'routing_power',
+            'routing_power_calibration',
+            'routing_power_grid',
         }
 
     @staticmethod
@@ -1948,6 +1951,7 @@ class SamplingEnsemble:
         metric_is_better: Callable,
         validation_metric: str,
     ) -> None:
+        routing_power_diagnostics = self._calibrate_routing_power(X_val, y_val, metric_is_better, validation_metric)
         full_metrics = self._evaluate_current_ensemble(X_val, y_val)
         self._log(f"Routed MoE metrics before local calibration: {full_metrics}")
 
@@ -2040,6 +2044,39 @@ class SamplingEnsemble:
             local_calibration_diagnostics=calibration_diagnostics,
             routing_refinement_diagnostics=routing_refinement,
         )
+
+    ROUTING_POWER_GRID = (0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0)
+
+    def _calibrate_routing_power(
+        self,
+        X_val: pd.DataFrame,
+        y_val: pd.Series,
+        metric_is_better: Callable,
+        validation_metric: str,
+    ) -> Dict[str, Any]:
+        """Select the inverse routing temperature on validation (0 = plain mean fallback).
+
+        Enabled with ``partitioner_config['routing_power_calibration']`` (default True).  Validation
+        predictions of experts are cached, so the grid costs only routing-weight evaluations.
+        """
+        enabled = self.partitioner_config.get('routing_power_calibration', True)
+        if not enabled or X_val is None or len(X_val) == 0 or not self.models:
+            return {'status': 'disabled'}
+        grid = self.partitioner_config.get('routing_power_grid', self.ROUTING_POWER_GRID)
+        scores = {}
+        best_power, best_score = self.router.routing_power, None
+        for power in grid:
+            self.router.routing_power = float(power)
+            score = self._evaluate_current_ensemble(X_val, y_val).get(validation_metric)
+            if score is None or not np.isfinite(float(score)):
+                continue
+            scores[float(power)] = float(score)
+            if best_score is None or metric_is_better(float(score), float(best_score)):
+                best_power, best_score = float(power), float(score)
+        self.router.routing_power = float(best_power)
+        self._log(f"Routing power calibrated on validation: power={best_power} ({validation_metric}={best_score})")
+        self.routing_power_diagnostics_ = {'status': 'calibrated', 'selected_power': best_power, 'scores': scores}
+        return self.routing_power_diagnostics_
 
     def _run_routing_refinement(
         self,

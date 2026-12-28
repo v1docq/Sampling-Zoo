@@ -106,6 +106,9 @@ class RoutedWeightedRouter:
             "router_mode": self.router_mode,
             "status": "not_fitted" if self.router_mode != "spectral" else "disabled",
         }
+        # Inverse routing temperature applied to base routing weights: w ∝ base ** power.
+        # 0 → plain mean over experts, 1 → partitioner routing as is, >1 → sharper (closer to hard routing).
+        self.routing_power = float(self.config.get("routing_power", 1.0))
 
     @staticmethod
     def _normalize_router_mode(router_mode: Any) -> str:
@@ -146,11 +149,21 @@ class RoutedWeightedRouter:
         partitioner: Any,
     ) -> np.ndarray:
         base_weights = self.base_weights(features=features, active_models=active_models, partitioner=partitioner)
+        base_weights = self.apply_routing_power(base_weights)
         if self.router_mode == "learned_head" and self.router_head_ is not None:
             return self._router_head_weights(base_weights, active_models)
         if self.router_mode == "constrained_gating" and self.gating_model_ is not None:
             return self._constrained_gating_weights(features, base_weights, active_models, partitioner)
         return base_weights
+
+    def apply_routing_power(self, weights: np.ndarray) -> np.ndarray:
+        power = float(getattr(self, "routing_power", 1.0))
+        if power == 1.0:
+            return weights
+        if power == 0.0:
+            return np.full_like(weights, 1.0 / max(weights.shape[1], 1), dtype=float)
+        powered = np.power(np.clip(np.asarray(weights, dtype=float), 1e-12, None), power)
+        return _normalize_routing_rows(powered, 1.0 / max(weights.shape[1], 1))
 
     def weights_are_final(self) -> bool:
         return self.router_mode == "constrained_gating" and self.gating_model_ is not None
