@@ -425,7 +425,8 @@ class SamplingEnsemble:
         features: pd.DataFrame,
         target: pd.Series,
     ) -> Dict[str, Any]:
-        if strategy_name in ['difficulty', 'uncertainty', 'balance', 'advanced_stratified']:
+        if strategy_name in ['difficulty', 'uncertainty', 'balance', 'advanced_stratified',
+                             'cluster_stratified', 'local_experts']:
             return self._fit_supervised_partitioner(partitioner, features, target)
         if strategy_name == 'rmt_contraction':
             return self._fit_target_aware_partitioner(partitioner, features, target)
