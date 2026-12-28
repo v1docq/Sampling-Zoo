@@ -97,6 +97,7 @@ class RMTContractionConfig:
     partition_selection_sample_size: int = 5000
     max_cluster_imbalance_ratio: float = 5.0
     min_cluster_fraction: float = 0.05
+    min_fixed_cluster_size: int = 20
     imbalance_penalty_weight: float = 0.15
     tiny_cluster_penalty_weight: float = 0.30
     target_contrast_weight: float = 0.0
@@ -264,6 +265,33 @@ class PartitionSelectionInfo:
     selection_sample_size: int
 
 
+def _merge_tiny_clusters(
+    embedding: np.ndarray,
+    labels: np.ndarray,
+    centers: np.ndarray,
+    min_size: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Reassign members of clusters smaller than ``min_size`` to the nearest kept centroid and
+    relabel clusters consecutively (fixed-k clustering can leave near-empty outlier clusters,
+    which become degenerate experts)."""
+
+    labels = np.asarray(labels)
+    ids, counts = np.unique(labels, return_counts=True)
+    kept = ids[counts >= max(1, int(min_size))]
+    if kept.size == 0 or kept.size == ids.size:
+        return labels, np.asarray(centers)
+    small = ~np.isin(labels, kept)
+    kept_centers = np.asarray(centers)[kept]
+    dist = ((embedding[small, None, :] - kept_centers[None, :, :]) ** 2).sum(axis=-1)
+    labels = labels.copy()
+    labels[small] = kept[np.argmin(dist, axis=1)]
+    lookup = np.full(int(ids.max()) + 1, -1, dtype=int)
+    lookup[kept] = np.arange(kept.size)
+    labels = lookup[labels]
+    new_centers = np.vstack([embedding[labels == j].mean(axis=0) for j in range(kept.size)])
+    return labels, new_centers
+
+
 class RMTContractionTensorSampler(SpectralSamplerBase):
     """
     Chunking sampler based on random feature contractions and sample-mode spectra.
@@ -368,6 +396,7 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
             "min_cluster_fraction",
             cfg.min_cluster_fraction,
         )
+        self.min_fixed_cluster_size = max(0, int(cfg.min_fixed_cluster_size))
         self.imbalance_penalty_weight = float(cfg.imbalance_penalty_weight)
         self.tiny_cluster_penalty_weight = float(cfg.tiny_cluster_penalty_weight)
         self.target_contrast_weight = float(cfg.target_contrast_weight)
@@ -1614,7 +1643,13 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
         n_clusters = min(requested_clusters, embedding.shape[0])
         self.clusterer_ = self._make_kmeans(n_clusters=n_clusters)
         labels = self.clusterer_.fit_predict(embedding)
-        self.cluster_centers_ = self.clusterer_.cluster_centers_
+        labels, self.cluster_centers_ = _merge_tiny_clusters(
+            embedding,
+            labels,
+            self.clusterer_.cluster_centers_,
+            self.min_fixed_cluster_size,
+        )
+        n_clusters = int(self.cluster_centers_.shape[0])
         self.partition_selection_info_ = PartitionSelectionInfo(
             requested_n_partitions=int(self.n_partitions),
             selected_n_partitions=int(n_clusters),
@@ -2240,6 +2275,21 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
                 self.budget_min_partition_fraction if hard_budget else 0.0
             ),
         )
+        if (
+            hard_budget
+            and not self.partition_budget_plan_.feasible
+            and self.budget_feasibility_mode != "hard"
+        ):
+            # Constraints came only from class coverage (e.g. a fixed-k clustering with
+            # tiny clusters): relax to a soft budget instead of failing.
+            self.partition_budget_plan_ = build_partition_budget_plan(
+                capacities,
+                total_rows=int(labels.size),
+                budget_ratio=self.sampling_budget_ratio,
+                min_rows_per_partition=1,
+                max_imbalance_ratio=None,
+                min_partition_fraction=0.0,
+            )
         if hard_budget and not self.partition_budget_plan_.feasible:
             raise ValueError(
                 "Selected partition candidate is infeasible for the sampling budget: "
@@ -2258,7 +2308,17 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
         row_selection_rng = np.random.default_rng(self.random_state)
         for cluster_id, cluster_idx in cluster_indices.items():
             name = f"chunk_{cluster_id}"
-            if self.resolved_class_coverage_policy_ == "preserve_local_classes":
+            # A single-class cluster trivially preserves its local classes: use the
+            # class-agnostic sketch instead of failing the exact-coverage check.
+            single_class_cluster = (
+                target_values is not None
+                and np.unique(target_values[cluster_idx]).size < 2
+            )
+            selected = None
+            if (
+                self.resolved_class_coverage_policy_ == "preserve_local_classes"
+                and not single_class_cluster
+            ):
                 if target_values is None:
                     raise ValueError(
                         "class-aware row selection requires a classification target"
@@ -2271,19 +2331,21 @@ class RMTContractionTensorSampler(SpectralSamplerBase):
                     random_state=row_selection_rng,
                 )
                 self.class_coverage_selection_plans_[name] = coverage_plan
-                if not coverage_plan.feasible:
+                if coverage_plan.feasible:
+                    selected = coverage_plan.selected_indices
+                    if coverage_plan.combined_sketch_plan is None:
+                        raise RuntimeError("Class-aware selection did not build a sketch plan")
+                    self._record_partition_sketch(
+                        name,
+                        coverage_plan.combined_sketch_plan,
+                    )
+                elif self.budget_feasibility_mode == "hard":
                     raise ValueError(
                         "Classification partition is infeasible for exact-budget "
                         f"class coverage ({name}): {coverage_plan.to_dict()}"
                     )
-                selected = coverage_plan.selected_indices
-                if coverage_plan.combined_sketch_plan is None:
-                    raise RuntimeError("Class-aware selection did not build a sketch plan")
-                self._record_partition_sketch(
-                    name,
-                    coverage_plan.combined_sketch_plan,
-                )
-            else:
+                # otherwise: fall back to the class-agnostic sketch below
+            if selected is None:
                 sketch_plan = self._build_sketch_from_cluster(
                     cluster_idx,
                     scores,
